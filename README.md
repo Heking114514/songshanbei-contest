@@ -76,9 +76,15 @@ bash "$release/run_submission.sh" \
 
 **一键脚本会在决赛统一用例成片后自动调用原版 `InfiniLM/examples/minimax_h3_compare.py`。** 首帧文件内容、提示词、步数、随机种子、帧数和画布宽高均与统一用例一致时触发。终端显示 `H3_PHASE_BEGIN compare`，原始结果保存在本次运行目录的 `compare/compare.log`。
 
+本仓库内置官方 FL2VA 基准视频。如果测评方需要更换，请严格遵循以下要求。
+
+- **位置和命名。** 将替换文件放在个人 AFS 的 `songshanbei-contest/reference/` 目录下，文件名固定为 `reference_fl2va.mp4`。
+- **格式。** 使用可完整解码的 MP4。基准视频须由官方 PyTorch 后端使用与待测成片相同的首帧、提示词、步数、随机种子和画布尺寸生成。决赛统一用例为 768×928、124 帧、24 FPS，包含一条 32 kHz AAC 双声道音轨。
+- **比较方式。** 更换同一用例的基准视频后，运行一键脚本前将 `reference/case.json` 的 `reference_bytes` 更新为新文件的实际字节数。更换整套用例时，按新参数生成成片，再用下方命令手动比较。新用例的基准视频也须与成片的分辨率、帧数和帧率一致。
+
 ### 手动复跑比较
 
-一键运行成功后，在同一个终端中按下面两步取得路径。手动比较会读取本次成片和随仓 PyTorch 参考，终端显示 `Size`、`Length` 和 `Average SSIM`。
+一键运行成功后，在同一个终端中按下面两步取得路径。手动比较会读取本次成片和 `reference/reference_fl2va.mp4`，终端显示 `Size`、`Length` 和 `Average SSIM`。
 
 **1. 取得本次结果目录 `run_dir`。** 在终端找到包含 `pipeline_rc=0 save_rc=0` 的 `H3_FORMAL_END` 行。先运行下面的命令，再把这一整行粘贴到提示符后，按回车。命令会提取 `afs=` 后的路径。
 
