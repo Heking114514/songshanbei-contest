@@ -17,9 +17,8 @@ from h3_delivery import file_row, safe_relative, verify, write_json
 from h3_source_identity import source_identity
 
 DIRECTORIES = ("InfiniCore", "InfiniLM", "ninetoothed", "scripts", "requirements",
-               "third_party", "inputs", "reference")
-ROOT_FILES = ("run_submission.sh", "README.md", "REPRODUCE.md", "UPLOAD.md",
-              ".gitattributes", ".gitignore", ".h3-release")
+               "third_party", "inputs", "reference", "doc")
+ROOT_FILES = ("run_submission.sh", "README.md", ".gitattributes", ".gitignore", ".h3-release")
 REQUIRED = ("run_submission.sh", "InfiniCore/xmake.lua", "InfiniLM/xmake.lua",
             "scripts/h3_source_stage.py", "scripts/h3_bootstrap.py",
             "scripts/h3_delivery.py", "scripts/h3_source_identity.py",

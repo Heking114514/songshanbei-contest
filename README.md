@@ -29,8 +29,11 @@ songshanbei-contest/
 ├── .gitignore
 ├── .h3-release
 ├── README.md
-├── REPRODUCE.md
-├── UPLOAD.md
+├── doc/
+│   ├── build_dependencies.md
+│   ├── fl2va_upstream_baseline_diff.md
+│   ├── reference.md
+│   └── upload.md
 ├── run_submission.sh
 ├── InfiniCore/
 ├── InfiniLM/
@@ -41,7 +44,6 @@ songshanbei-contest/
 ├── inputs/
 │   └── first_frame.png
 ├── reference/
-│   ├── README.md
 │   ├── case.json
 │   └── reference_fl2va.mp4
 ├── requirements/
@@ -130,7 +132,7 @@ PYTHONPATH="$node_root/work/python" /usr/local/bin/python3 -Bu \
 | `workflow.log` | 本次运行日志 |
 | `saved-manifest.json` | AFS 保存清单 |
 
-运行环境、依赖和实现见 [技术说明](REPRODUCE.md)。
+相对上游的改动、运行环境、离线依赖与分阶段实测见 [FL2VA 技术说明](doc/fl2va_upstream_baseline_diff.md)。
 
 ## 第三方源码基线
 
@@ -143,4 +145,4 @@ PYTHONPATH="$node_root/work/python" /usr/local/bin/python3 -Bu \
 | NineToothed（随仓源码基线） | [da3078814e92fbad1f45a90c446244bd680d4fad](https://github.com/InfiniTensor/ninetoothed/commit/da3078814e92fbad1f45a90c446244bd680d4fad) | [ninetoothed/](ninetoothed) |
 | FlagTree（离线 wheel 源码） | [47970467c4d75a9cfffb84426383c7e7a9f2557a](https://github.com/flagos-ai/FlagTree/commit/47970467c4d75a9cfffb84426383c7e7a9f2557a) | [patch_flagtree_build.py](third_party/h3/patch_flagtree_build.py) |
 
-NineToothed 首次导入的 165 个文件与该上游提交逐一比对，差异为两处 Triton 源码修改和一处换行格式。FlagTree wheel 来源、构建补丁和许可证见 [构建依赖说明](third_party/h3/README.md)。
+NineToothed 首次导入的 165 个文件与该上游提交逐一比对，差异为两处 Triton 源码修改和一处换行格式。FlagTree wheel 来源、构建补丁和许可证见 [构建依赖说明](doc/build_dependencies.md)。

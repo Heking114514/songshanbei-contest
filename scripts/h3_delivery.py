@@ -132,8 +132,9 @@ def package(repo, wheelhouse, output, evidence=None):
         rows = source_rows(release)
         verify_assets(release)
         wheel_input(release / "third_party/offline-wheels", wheels)
-        if not (release / "UPLOAD.md").is_file():
-            raise RuntimeError("Release is missing UPLOAD.md")
+        for name in ("upload.md", "fl2va_upstream_baseline_diff.md", "build_dependencies.md", "reference.md"):
+            if not (release / "doc" / name).is_file():
+                raise RuntimeError("Release is missing doc/" + name)
         if evidence is not None:
             copy_evidence(evidence.resolve(), release / "example-output", revision)
         release.rename(output)
