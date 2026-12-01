@@ -130,8 +130,6 @@ PYTHONPATH="$node_root/work/python" /usr/local/bin/python3 -Bu \
 | `workflow.log` | 本次运行日志 |
 | `saved-manifest.json` | AFS 保存清单 |
 
-填写决赛报告时，使用上面统一用例的一键命令作为复现指令，并将 `compare/compare.log` 中的 FL2VA 结果原样填入报告。
-
 运行环境、依赖和实现见 [技术说明](REPRODUCE.md)。
 
 ## 第三方源码基线
