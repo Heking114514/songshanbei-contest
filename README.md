@@ -16,20 +16,12 @@
 
 ## 上传和运行
 
-在本地空目录中用 Bash 执行以下命令。从公开仓库克隆并切换到 `final_submission` 分支，再导出同一提交的发布文件。
-
 ```bash
-(
-  set -euo pipefail
-  git clone --no-checkout --depth 1 --single-branch --branch final_submission \
-    https://github.com/Heking114514/songshanbei-contest.git songshanbei-contest-git
-  git -C songshanbei-contest-git switch final_submission
-  mkdir songshanbei-contest
-  git -C songshanbei-contest-git archive --format=tar HEAD | tar -xf - -C songshanbei-contest
-)
+git clone https://github.com/Heking114514/songshanbei-contest.git
+git -C songshanbei-contest checkout final_submission
 ```
 
-在平台文件管理中打开个人 AFS 根目录，上传导出的 `songshanbei-contest/` 整个目录，包括隐藏文件。已有同名发布时，先备份旧目录，再回到 AFS 根目录上传。上传完成后，按下列目录树核对，`run_submission.sh` 应直接位于 `$IFAB_AFS_HOME/songshanbei-contest/run_submission.sh`。
+确保文件夹结构，文件夹命名一致，文件夹无嵌套
 
 ```text
 songshanbei-contest/
