@@ -2,7 +2,6 @@
 #define __SWIGLU_CUDA_API_H__
 
 #include "../../../elementwise/nvidia/elementwise_nvidia_api.cuh"
-#include "../../../elementwise/nvidia/h3_row_strided.cuh"
 
 namespace op::swiglu::nvidia {
 class Descriptor final : public InfiniopDescriptor {
@@ -10,8 +9,6 @@ class Descriptor final : public InfiniopDescriptor {
     op::elementwise::ElementwiseInfo _info;
     std::unique_ptr<op::elementwise::nvidia::DeviceImpl> _device_info;
     size_t _workspace_size;
-    bool _h3_row_strided{false};
-    op::elementwise::nvidia::H3RowStridedMeta<2> _h3_rows{};
 
     Descriptor(infiniDtype_t dtype, op::elementwise::ElementwiseInfo info,
                op::elementwise::nvidia::DeviceImpl *device_info, size_t workspace_size,

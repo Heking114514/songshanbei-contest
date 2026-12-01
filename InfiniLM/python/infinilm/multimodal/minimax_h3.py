@@ -11,6 +11,7 @@ import torch
 from infinilm.cache import StaticKVCacheConfig
 from infinilm.distributed import DistConfig
 from infinilm.infer_engine import InferEngine
+from infinilm.lib import _infinilm
 from infinilm.modeling_utils import load_model_state_dict_by_file
 from infinilm.multimodal.minimax_h3_cache import MiniMaxH3ConditionCache
 from transformers import AutoConfig, Qwen3VLForConditionalGeneration
@@ -29,6 +30,20 @@ _DEVICE_TYPE_MAP = {
 
 def _runtime_device_type(device: str) -> str:
     return _DEVICE_TYPE_MAP.get(device.lower(), device.lower())
+
+
+def create_local_tp_group(devices: Sequence[int]):
+    device = infinicore.device("cuda", devices[0])
+    return _infinilm.LocalTpGroup(list(devices), device._underlying.type)
+
+
+def prepare_hygon_blas(devices: Sequence[int]) -> None:
+    from time import perf_counter
+
+    started = perf_counter()
+    runtime_devices = [infinicore.device("cuda", index)._underlying for index in devices]
+    InferEngine.prepare_hygon_blas(runtime_devices)
+    print(f"H3_STARTUP_BLAS_OVERLAP seconds={perf_counter() - started:.6f}", flush=True)
 
 
 @dataclass(frozen=True)
@@ -169,6 +184,8 @@ class MiniMaxH3ConditionEncoder(Qwen3VLForConditionalGeneration):
         dtype: torch.dtype = torch.bfloat16,
         load_weights: bool = True,
         max_cache_len: int = 32768,
+        concurrent_init: bool = False,
+        local_tp_group=None,
         **_: Any,
     ) -> None:
         torch.nn.Module.__init__(self)
@@ -200,13 +217,31 @@ class MiniMaxH3ConditionEncoder(Qwen3VLForConditionalGeneration):
         self.runtime_device = infinicore.device(_runtime_device_type(device), device_id)
         self.torch_device = torch.device("cuda", device_id)
         self._dtype = dtype
+        text_config = self.config.text_config
+        self.max_cache_len = max_cache_len or text_config.max_position_embeddings
+        use_lazy_cache = bool(torch.version.hip and _runtime_device_type(device) == "cuda")
+        self._kv_capacity = 0 if use_lazy_cache else self.max_cache_len
+        rope_scaling = text_config.rope_scaling or {}
+        rope_type = rope_scaling.get("type", rope_scaling.get("rope_type", "default"))
+        text_overrides = {}
+        if rope_type == "default":
+            # Default RoPE computes positions independently. The conditioner
+            # always starts with an empty KV prefix, and visual positions are
+            # compressed, so positions fit within its existing cache capacity.
+            text_overrides["max_position_embeddings"] = min(
+                text_config.max_position_embeddings, self.max_cache_len
+            )
         self.engine = InferEngine(
             str(self.text_encoder_path),
             device=self.runtime_device,
             distributed_config=distributed_config,
-            cache_config=StaticKVCacheConfig(1, max_cache_len),
+            cache_config=None if use_lazy_cache else StaticKVCacheConfig(1, max_cache_len),
+            concurrent_init=concurrent_init,
+            local_tp_group=local_tp_group,
             hf_config_overrides={
+                "text_config": text_overrides,
                 "condition_encoder_mode": True,
+                "condition_encoder_shared_embedding": concurrent_init,
                 "condition_encoder_num_hidden_layers": self.num_hidden_layers,
                 "condition_encoder_skip_final_norm": True,
                 "load_only_model_keys": True,
@@ -218,6 +253,8 @@ class MiniMaxH3ConditionEncoder(Qwen3VLForConditionalGeneration):
                 self.engine,
                 str(self.text_encoder_path),
                 dtype=self.engine.dtype,
+                collect_each_shard=False,
+                concurrent_load=bool(torch.version.hip and len(distributed_config.tp_device_ids) > 1),
             )
 
         self.model = _MiniMaxH3NativeQwen3VLModel(self)
@@ -269,6 +306,11 @@ class MiniMaxH3ConditionEncoder(Qwen3VLForConditionalGeneration):
         )
         merge_size = int(self.config.vision_config.spatial_merge_size)
         sequence_length = input_ids.shape[1]
+        if sequence_length > self.max_cache_len:
+            raise ValueError(
+                f"Qwen3-VL sequence length {sequence_length} exceeds the "
+                f"condition encoder KV capacity {self.max_cache_len}"
+            )
         position_ids = torch.zeros(
             (3, sequence_length), dtype=torch.int64, device=input_ids.device
         )
@@ -403,6 +445,17 @@ class MiniMaxH3ConditionEncoder(Qwen3VLForConditionalGeneration):
 
     def encode(self, model_inputs: Mapping[str, Any]) -> torch.Tensor:
         native_inputs = self._prepare_native_inputs(model_inputs)
+        sequence_length = model_inputs["input_ids"].shape[1]
+        if sequence_length > self._kv_capacity:
+            # Each call prefills from an empty prefix. Grow in blocks so
+            # subsequent requests of similar size can reuse the allocated KV.
+            block_size = 256
+            rounded_length = ((sequence_length + block_size - 1) // block_size) * block_size
+            capacity = min(self.max_cache_len, rounded_length)
+            self.engine.reset_cache(StaticKVCacheConfig(1, capacity))
+            self._kv_capacity = capacity
+        if self.torch_device.type == "cuda":
+            torch.cuda.current_stream(self.torch_device).synchronize()
         input_ids = native_inputs.pop("input_ids")
         output = self.engine.forward_raw(input_ids, **native_inputs)
         return MiniMaxH3TransformerRunner._to_torch(output["logits"], self.torch_device)
@@ -427,6 +480,8 @@ class MiniMaxH3TransformerRunner:
         tp_size: int = 1,
         tp_device_ids: Sequence[int] | None = None,
         load_weights: bool = True,
+        concurrent_init: bool = False,
+        local_tp_group=None,
     ) -> None:
         self.transformer_path = Path(transformer_path)
         if (self.transformer_path / "transformer" / "config.json").is_file():
@@ -452,6 +507,8 @@ class MiniMaxH3TransformerRunner:
             str(self.transformer_path),
             device=self.device,
             distributed_config=distributed_config,
+            concurrent_init=concurrent_init,
+            local_tp_group=local_tp_group,
         )
         self.rope_freq_dim = int(self.engine.hf_config.get("rope_freq_dim", 16))
         self.rope_theta = float(self.engine.hf_config.get("rope_theta", 10000.0))
@@ -460,6 +517,8 @@ class MiniMaxH3TransformerRunner:
                 self.engine,
                 str(self.transformer_path),
                 dtype=self.engine.dtype,
+                collect_each_shard=False,
+                concurrent_load=bool(torch.version.hip and len(distributed_config.tp_device_ids) > 1),
             )
 
     def begin_generation(self) -> int:
@@ -544,6 +603,11 @@ class MiniMaxH3TransformerRunner:
         native_inputs["rotary_cos_sin_cache"], native_inputs["position_ids"] = (
             self._static_native_inputs
         )
+        # Publish Torch copies and newly prepared conditions before native
+        # worker streams can dereference the borrowed buffers.
+        for device in {tensor.device for tensor in torch_inputs.values()}:
+            if device.type == "cuda":
+                torch.cuda.current_stream(device).synchronize()
         output = self.engine.forward_raw(
             None, minimax_h3_cache_id=self._condition_cache.revision, **native_inputs
         )

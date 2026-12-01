@@ -199,6 +199,9 @@ def load_model_state_dict_by_file(
     model: infinicore.nn.Module,
     model_path: str,
     dtype=infinicore.dtype,
+    *,
+    collect_each_shard: bool = True,
+    concurrent_load: bool = False,
 ) -> Dict[str, infinicore.Tensor]:
     """
     Load the model weights from file.
@@ -223,6 +226,7 @@ def load_model_state_dict_by_file(
     already_loaded_keys = []
     embed_tokens_torch_unscaled = None
     weights_processed = False
+    load_options = {"concurrent": True} if concurrent_load else {}
 
     remapper = _WEIGHT_REMAPPER.get(model_type)
     preserve_fp32_prefixes = (
@@ -300,11 +304,14 @@ def load_model_state_dict_by_file(
             model_param_infini = {}
             for key in model_param.keys():
                 model_param_infini[key] = infinicore.from_torch(model_param[key])
-            model.load_state_dict(model_param_infini, strict=False)
-            infinicore.sync_device()
+            model.load_state_dict(model_param_infini, strict=False, **load_options)
+            # The concurrent native loader has already drained each rank's stream.
+            if not concurrent_load:
+                infinicore.sync_device()
             del model_param_infini
             del model_param
-            gc.collect()
+            if collect_each_shard:
+                gc.collect()
         if not (
             "lm_head.weight" in model_keys
             and "lm_head.weight" not in already_loaded_keys
@@ -313,7 +320,7 @@ def load_model_state_dict_by_file(
             embed_tokens_torch_unscaled = None
             gc.collect()
 
-        model.process_weights_after_loading()
+        model.process_weights_after_loading(**load_options)
         weights_processed = True
 
     elif os.path.exists(os.path.join(model_path, "pytorch_model.bin")):
@@ -354,7 +361,7 @@ def load_model_state_dict_by_file(
             )
             already_loaded_keys.append(key)
 
-        model.load_state_dict(model_param_infini, strict=True)
+        model.load_state_dict(model_param_infini, strict=True, **load_options)
         infinicore.sync_device()
         del model_param_infini
         del model_params
@@ -367,7 +374,7 @@ def load_model_state_dict_by_file(
     if "lm_head.weight" in model_keys and "lm_head.weight" not in already_loaded_keys:
         if embed_tokens_torch_unscaled is not None:
             lm_head_tensor = infinicore.from_torch(embed_tokens_torch_unscaled)
-            model.load_state_dict({"lm_head.weight": lm_head_tensor}, strict=False)
+            model.load_state_dict({"lm_head.weight": lm_head_tensor}, strict=False, **load_options)
             already_loaded_keys.append("lm_head.weight")
             del lm_head_tensor
             embed_tokens_torch_unscaled = None
@@ -376,7 +383,7 @@ def load_model_state_dict_by_file(
     check_parameters(model_keys, already_loaded_keys)
 
     if not weights_processed:
-        model.process_weights_after_loading()
+        model.process_weights_after_loading(**load_options)
 
     t2 = time.time()
     print(f" load weights over! {(t2 - t1) * 1000} ms \n")

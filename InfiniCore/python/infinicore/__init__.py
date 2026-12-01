@@ -54,6 +54,9 @@ from infinicore.ops.add import add
 from infinicore.ops.add_rms_norm import add_rms_norm, add_rms_norm_inplace
 from infinicore.ops.addbmm import addbmm
 from infinicore.ops.addcmul import addcmul
+from infinicore.ops.h3_modulation import h3_modulation, h3_modulation_
+from infinicore.ops.h3_qk_norm_rope import h3_qk_norm_rope, h3_qk_norm_rope_
+from infinicore.ops.h3_rms_modulation import h3_rms_modulation, h3_rms_modulation_
 from infinicore.ops.addr import addr
 from infinicore.ops.all import all
 from infinicore.ops.argwhere import argwhere
@@ -240,6 +243,12 @@ __all__ = [
     "uint8",
     # Operations.
     "addcmul",
+    "h3_modulation",
+    "h3_modulation_",
+    "h3_qk_norm_rope",
+    "h3_qk_norm_rope_",
+    "h3_rms_modulation",
+    "h3_rms_modulation_",
     "atanh",
     "binary_cross_entropy_with_logits",
     "cdist",

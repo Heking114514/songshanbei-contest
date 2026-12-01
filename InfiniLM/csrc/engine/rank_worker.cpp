@@ -3,9 +3,16 @@
 #include "infinicore/ops.hpp"
 #include "infinicore/ops/distributed/send_recv.hpp"
 #include <spdlog/spdlog.h>
+#include <chrono>
 #include <stdexcept>
 
 namespace infinilm::engine {
+namespace {
+double startup_seconds() {
+    return std::chrono::duration<double>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+} // namespace
 
 RankWorker::RankWorker(
     std::shared_ptr<infinilm::global_state::InfinilmConfig> infinilm_config,
@@ -285,7 +292,9 @@ void RankWorker::thread_loop() {
             std::lock_guard<std::mutex> lk(mutex_);
 
             // Initialize device & model outside of holding the main mutex to avoid blocking callers.
+            const double device_started = startup_seconds();
             infinicore::context::setDevice(rank_info_.device);
+            const double device_ready = startup_seconds();
 
             // Initialize global enviromnet.
             infinilm::global_state::initialize_model_parallel(rank_info_);
@@ -293,10 +302,17 @@ void RankWorker::thread_loop() {
             infinilm::global_state::initialize_infinilm_config(infinilm_config_);
 
             // Create model using factory (may be expensive)
+            const double model_started = startup_seconds();
             model_ = InfinilmModelFactory::createModel(
                 model_config_,
                 rank_info_.device,
                 pending_cache_config_ != nullptr ? pending_cache_config_.get() : nullptr);
+            const double model_ready = startup_seconds();
+            spdlog::info("H3_STARTUP_RANK model={} rank={} device_begin={:.6f} device_ready={:.6f} "
+                         "model_begin={:.6f} model_end={:.6f} model_s={:.6f}",
+                         model_config_->get_or<std::string>("model_type", ""),
+                         rank_info_.tp_rank, device_started, device_ready,
+                         model_started, model_ready, model_ready - model_started);
             if (enable_graph_compiling_ && rank_info_.pp_size == 1) {
                 compiler_ = std::make_unique<GeneralCompiler>(model_, barrier_);
             }

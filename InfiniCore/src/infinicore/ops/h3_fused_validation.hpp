@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <stdexcept>
 
-namespace infinicore::op::h3_experiment_detail {
+namespace infinicore::op::h3_fused_detail {
 inline bool overlaps(const Tensor &a, const Tensor &b) {
     if (a->numel() == 0 || b->numel() == 0) {
         return false;
@@ -25,4 +25,4 @@ inline bool overlaps(const Tensor &a, const Tensor &b) {
     return start_a < start_b ? start_b - start_a < extent(a)
                             : start_a - start_b < extent(b);
 }
-} // namespace infinicore::op::h3_experiment_detail
+} // namespace infinicore::op::h3_fused_detail

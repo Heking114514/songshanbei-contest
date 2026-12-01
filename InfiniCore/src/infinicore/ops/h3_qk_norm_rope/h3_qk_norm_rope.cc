@@ -40,8 +40,8 @@ void h3_qk_norm_rope_(
     }
     if (q->ndim() != 3 || q->size(1) == 0 || q->size(1) > 64 || q->size(2) != 128
         || k->shape() != q->shape() || q_out->shape() != q->shape() || k_out->shape() != k->shape()
-        || cache->ndim() != 2 || cache->size(0) == 0 || cache->size(1) == 0
-        || cache->size(1) > 128 || cache->size(1) % 6 != 0
+        || cache->ndim() != 2 || cache->size(0) == 0
+        || cache->size(1) <= 0 || cache->size(1) > 128 || cache->size(1) % 6 != 0
         || positions->ndim() != 1 || positions->size(0) != q->size(0)
         || q_weight->shape() != Shape{128} || k_weight->shape() != Shape{128}) {
         throw std::invalid_argument("H3 QK fusion expects [N,heads<=64,128], [128], [R,rotary_dim], [N]");
@@ -66,12 +66,12 @@ void h3_qk_norm_rope_(
     }
     for (const auto &out : {q_out, k_out}) {
         for (const auto &in : {q, k, q_weight, k_weight, cache, positions}) {
-            if (h3_experiment_detail::overlaps(out, in)) {
+            if (h3_fused_detail::overlaps(out, in)) {
                 throw std::invalid_argument("H3 QK fusion output must not alias inputs");
             }
         }
     }
-    if (h3_experiment_detail::overlaps(q_out, k_out)) {
+    if (h3_fused_detail::overlaps(q_out, k_out)) {
         throw std::invalid_argument("H3 QK fusion outputs must be disjoint");
     }
     H3QKNormRoPE::execute(q_out, k_out, q, k, q_weight, k_weight, cache, positions, q_epsilon, k_epsilon);

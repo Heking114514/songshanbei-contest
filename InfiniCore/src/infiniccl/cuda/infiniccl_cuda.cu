@@ -3,6 +3,7 @@
 #include <cstring>
 #include <cuda_runtime.h>
 #include <iostream>
+#include <new>
 #include <nccl.h>
 #include <vector>
 
@@ -85,6 +86,65 @@ infiniStatus_t commInitAll(
     return INFINI_STATUS_SUCCESS;
 }
 
+infiniStatus_t hygonCommPrepareAll(
+    infinicclComm_t *comms, int ndevice, const int *device_ids) {
+#ifndef ENABLE_HYGON_API
+    return INFINI_STATUS_DEVICE_TYPE_NOT_SUPPORTED;
+#else
+    if (!comms || !device_ids || ndevice < 2) {
+        return INFINI_STATUS_BAD_PARAM;
+    }
+    for (int rank = 0; rank < ndevice; ++rank) {
+        comms[rank] = new (std::nothrow) InfinicclComm{
+            INFINI_DEVICE_HYGON, device_ids[rank], nullptr, rank, ndevice};
+        if (!comms[rank]) {
+            for (int previous = 0; previous < rank; ++previous) {
+                delete comms[previous];
+                comms[previous] = nullptr;
+            }
+            return INFINI_STATUS_INTERNAL_ERROR;
+        }
+    }
+    return INFINI_STATUS_SUCCESS;
+#endif
+}
+
+infiniStatus_t hygonCommConnectAll(
+    infinicclComm_t *comms, int ndevice, const int *device_ids) {
+#ifndef ENABLE_HYGON_API
+    return INFINI_STATUS_DEVICE_TYPE_NOT_SUPPORTED;
+#else
+    if (!comms || !device_ids || ndevice < 2) {
+        return INFINI_STATUS_BAD_PARAM;
+    }
+    for (int rank = 0; rank < ndevice; ++rank) {
+        const auto *comm = comms[rank];
+        if (!comm || comm->device_type != INFINI_DEVICE_HYGON || comm->comm ||
+            comm->device_id != device_ids[rank] || comm->rank != rank || comm->world_size != ndevice) {
+            return INFINI_STATUS_BAD_PARAM;
+        }
+    }
+    try {
+        std::vector<ncclComm_t> native(ndevice);
+        const auto status = ncclCommInitAll(native.data(), ndevice, device_ids);
+        if (status != ncclSuccess) {
+            for (auto comm : native) {
+                if (comm) {
+                    ncclCommAbort(comm);
+                }
+            }
+            CHECK_NCCL(status);
+        }
+        for (int rank = 0; rank < ndevice; ++rank) {
+            comms[rank]->comm = native[rank];
+        }
+    } catch (...) {
+        return INFINI_STATUS_INTERNAL_ERROR;
+    }
+    return INFINI_STATUS_SUCCESS;
+#endif
+}
+
 infiniStatus_t getUniqueId(infinicclUniqueId_t *unique_id) {
     if (unique_id == nullptr) {
         return INFINI_STATUS_NULL_POINTER;
@@ -119,7 +179,10 @@ infiniStatus_t commInitRank(
 }
 
 infiniStatus_t commDestroy(infinicclComm_t comm) {
-    CHECK_NCCL(ncclCommDestroy(getNcclComm(comm)));
+    const auto native = getNcclComm(comm);
+    if (native) {
+        CHECK_NCCL(ncclCommDestroy(native));
+    }
     delete comm;
     return INFINI_STATUS_SUCCESS;
 }

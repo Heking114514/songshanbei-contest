@@ -48,6 +48,9 @@ private:
     INFINICORE_NN_MODULE(infinicore::nn::RMSNorm, norm);
 
     bool skip_final_norm_{false};
+    bool shared_embed_tokens_{false};
+    size_t embedding_width_{0};
+    infinicore::DataType embedding_dtype_;
 };
 
 } // namespace infinilm::models::qwen3_vl

@@ -1,9 +1,12 @@
 #include "qwen3_5_vision.hpp"
+#include "../h3_attention_dispatch.hpp"
 
 #include "../../utils.hpp"
 
 #include <infinicore/ops.hpp>
+#include <infinicore/ops/flash_attention.hpp>
 #include <infinicore/ops/mha.hpp>
+#include <infinicore/ops/mul_scalar.hpp>
 #include <infinicore/ops/upsample_bilinear.hpp>
 
 #include <algorithm>
@@ -163,10 +166,41 @@ infinicore::Tensor Qwen35VisionAttention::forward(
     apply_2d_rope(q);
     apply_2d_rope(k);
 
-    auto out = infinicore::op::mha(q->unsqueeze(0), k->unsqueeze(0), v,
-                                   std::nullopt, scale_, false)
-                   ->view({seq_len, hidden_size_});
-    return proj_->forward(out);
+    constexpr size_t flash_head_dim = 128;
+    const auto device = q->device();
+    auto out = [&]() {
+        if (device.getType() == infinicore::Device::Type::HYGON
+            && q->dtype() == infinicore::DataType::BF16 && head_dim_ <= flash_head_dim) {
+            // The vision encoder uses 72 lanes per head. Pad with zeros to
+            // reuse the NineToothed BF16 kernel and keep the original scale.
+            const auto pad_heads = [&](const infinicore::Tensor &tensor) {
+                auto padded = infinicore::Tensor::zeros(
+                    {1, seq_len, num_heads_, flash_head_dim}, tensor->dtype(), device);
+                padded->narrow({{3, 0, head_dim_}})->copy_from(tensor);
+                return padded->permute({0, 2, 1, 3});
+            };
+            auto lengths = infinicore::op::mul_scalar(
+                infinicore::Tensor::ones({1}, infinicore::DataType::F64, device),
+                static_cast<double>(seq_len));
+            auto kv_len = infinicore::Tensor::empty({1}, infinicore::DataType::I32, device);
+            infinicore::op::cast_(kv_len, lengths);
+            auto padded_out = infinicore::Tensor::empty(
+                {1, seq_len, num_heads_, flash_head_dim}, q->dtype(), device);
+            infinicore::op::flash_attention_(
+                padded_out->permute({0, 2, 1, 3}),
+                pad_heads(q->unsqueeze(0)), pad_heads(k->unsqueeze(0)), pad_heads(v),
+                kv_len, scale_, false);
+            [[maybe_unused]] static const bool logged =
+                log_h3_attention_dispatch("vision", "ninetoothed_flash_attention_padded_head");
+            return padded_out->narrow({{3, 0, head_dim_}})->contiguous();
+        }
+        auto output = infinicore::op::mha(q->unsqueeze(0), k->unsqueeze(0), v,
+                                         std::nullopt, scale_, false);
+        [[maybe_unused]] static const bool logged = log_h3_attention_dispatch("vision", "mha");
+        return output;
+    }();
+    auto projected_input = out->view({seq_len, hidden_size_});
+    return proj_->forward(projected_input);
 }
 
 Qwen35VisionMLP::Qwen35VisionMLP(const nlohmann::json &config,

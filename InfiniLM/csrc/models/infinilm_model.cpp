@@ -48,6 +48,7 @@ std::vector<infinicore::Tensor> InfinilmModel::default_allocate_kv_cache_tensors
             throw std::runtime_error("infinilm::InfinilmModel::default_allocate_kv_cache_tensors: invalid static kv cache config type");
         }
         kv_cache_vec.resize(num_hidden_layers);
+        const bool async_zero = rank_info.device.getType() == infinicore::Device::Type::HYGON;
 
         for (size_t layer_idx = local_layer_begin; layer_idx < local_layer_end; ++layer_idx) {
             auto kv_cache = cache::StaticKVCache::create_layer_kv_cache(
@@ -57,8 +58,12 @@ std::vector<infinicore::Tensor> InfinilmModel::default_allocate_kv_cache_tensors
                 num_key_value_heads,
                 max_position_embeddings,
                 dtype,
-                *static_kv_cache_config);
+                *static_kv_cache_config,
+                async_zero);
             kv_cache_vec[layer_idx] = kv_cache;
+        }
+        if (async_zero) {
+            infinicore::context::syncStream();
         }
         break;
     }

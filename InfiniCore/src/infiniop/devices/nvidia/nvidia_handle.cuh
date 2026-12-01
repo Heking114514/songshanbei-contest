@@ -31,7 +31,7 @@ class Handle::Internal {
     using Fn = std::function<infiniStatus_t(T)>;
 
 public:
-    Internal(int);
+    Internal(infiniDevice_t, int);
 
     infiniStatus_t useCublas(cudaStream_t stream, const Fn<cublasHandle_t> &f) const;
 #ifdef ENABLE_CUDNN_API

@@ -7,7 +7,7 @@ namespace infinicore::op {
 
 // BF16 [1,N,H] x/branch, BF16 [R,6H] table, I64 [N] indices.
 // Modes: 0 MSA AdaLN, 1 MSA gate, 2 MLP AdaLN, 3 MLP gate.
-// AdaLN ignores branch. All tensors must be contiguous on NVIDIA/HYGON.
+// AdaLN ignores branch. The formal backend is NineToothed on HYGON.
 // Every index must be in [0,R); invalid device indices trap asynchronously.
 // Output is freshly allocated; the underscore form forbids all output aliases.
 INFINICORE_GRAPH_OP_CLASS(H3Modulation, Tensor, const Tensor &, const Tensor &,

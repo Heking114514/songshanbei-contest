@@ -69,7 +69,8 @@ end
 toolchain("hygon.toolchain")
     set_toolset("cc"  , "clang"  )
     set_toolset("cxx" , "clang++")
-    local nvcc_path = resolve_hygon_cuda_tool("nvcc")
+    local wrapper = os.getenv("H3_DTK_NVCC_WRAPPER")
+    local nvcc_path = wrapper and ("nvcc@" .. wrapper) or resolve_hygon_cuda_tool("nvcc")
     set_toolset("cu"  , nvcc_path)
     set_toolset("culd", nvcc_path)
     set_toolset("cu-ccbin", "$(env CXX)", "$(env CC)")
@@ -163,9 +164,21 @@ target("infiniop-hygon")
     remove_files("../src/infiniop/ops/gptq_qyblas_gemm/nvidia/*.cu")
     remove_files("../src/infiniop/ops/histc/nvidia/*.cu")
     remove_files("../src/infiniop/ops/quant/per_tensor_quant_int8/nvidia/*.cu")
+    if has_config("h3-ninetoothed") then
+        add_files("../build/h3_ninetoothed/*.cpp", {defines = {"__HIP_PLATFORM_AMD__"}})
+        add_files("../src/infiniop/ops/h3_*/ninetoothed/*.cc")
+        add_files("../src/infiniop/ops/addcmul/nvidia/addcmul_nvidia.cu",
+                  "../src/infiniop/ops/swiglu/nvidia/swiglu_nvidia_cuda.cu",
+                  {defines = {"ENABLE_H3_NINETOOTHED"}})
+        add_links("amdhip64")
+    end
     if has_config("ninetoothed") then
         add_files("../build/ninetoothed/*.c", "../build/ninetoothed/*.cpp", {cxxflags = {"-Wno-return-type"}})
     end
+    -- Keep retired H3 CUDA sources out of the Hygon glob in every configuration.
+    remove_files("../src/infiniop/ops/h3_modulation/nvidia/*.cu")
+    remove_files("../src/infiniop/ops/h3_rms_modulation/nvidia/*.cu")
+    remove_files("../src/infiniop/ops/h3_qk_norm_rope/nvidia/*.cu")
 target_end()
 
 target("infinirt-hygon")
@@ -292,6 +305,9 @@ target("infinicore_cpp_api")
     add_defines("__HIP_PLATFORM_AMD__")
     add_defines("C10_CUDA_NO_CMAKE_CONFIGURE_FILE")
     add_defines("TORCH_CUDA_CPP_API=TORCH_HIP_CPP_API")
+    if has_config("ninetoothed") then
+        add_defines("ENABLE_NINETOOTHED")
+    end
 
     if has_config("aten") then
         add_defines("ENABLE_ATEN")

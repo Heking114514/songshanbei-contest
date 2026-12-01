@@ -11,11 +11,6 @@
 // Opt-in scheduling only. Arithmetic remains in the existing operator functors.
 namespace op::elementwise::nvidia {
 
-inline bool h3ExperimentEnabled(const char *name) {
-    const char *value = std::getenv(name);
-    return value != nullptr && std::strcmp(value, "1") == 0;
-}
-
 template <size_t N>
 struct H3RowStridedMeta {
     size_t width{0};

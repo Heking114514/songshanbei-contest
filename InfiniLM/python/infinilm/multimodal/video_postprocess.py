@@ -33,6 +33,8 @@ def install_video_postprocess(processor: Any) -> bool:
     contracts retain the original method. Chunking caps temporary device
     buffers; no frame/result cache survives a call.
     """
+    # The optimization remains available for explicit experiments, but the
+    # formal default is the original Diffusers processor.
     enabled = os.environ.get("H3_EXPERIMENT_VIDEO_POSTPROCESS", "0")
     if enabled not in ("0", "1"):
         raise ValueError("H3_EXPERIMENT_VIDEO_POSTPROCESS must be 0 or 1")

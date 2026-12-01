@@ -17,6 +17,8 @@
 
 namespace infinilm::models::minimax_h3 {
 
+struct MiniMaxH3RowShard;
+
 class MiniMaxH3Attention : public infinicore::nn::Module {
 public:
     MiniMaxH3Attention(size_t hidden_size,
@@ -30,12 +32,24 @@ public:
         const infinicore::Tensor &hidden_states,
         const std::shared_ptr<infinicore::nn::RoPE> &rope = nullptr,
         const std::optional<infinicore::Tensor> &position_ids = std::nullopt,
-        const std::optional<infinicore::Tensor> &rotary_cos_sin_cache = std::nullopt) const;
+        const std::optional<infinicore::Tensor> &rotary_cos_sin_cache = std::nullopt,
+        const std::optional<infinicore::Tensor> &packed_kv_lengths = std::nullopt,
+        bool local_projection = false,
+        const MiniMaxH3RowShard *sequence_output = nullptr) const;
 
     void process_weights_after_loading() override;
     void reset_runtime_state() const override;
+    size_t release_sequence_weights() const;
+    std::pair<size_t, size_t> sequence_output_weight_shape() const {
+        const auto weight = out_proj_->weight();
+        return {weight->size(1), weight->size(0)};
+    }
 
 private:
+    infinicore::Tensor project_sequence_rows(
+        const infinicore::Tensor &head_output, const MiniMaxH3RowShard &rows) const;
+
+    mutable infinicore::Tensor sequence_out_weight_;
     size_t num_heads_;
     size_t head_dim_;
     size_t inner_dim_;
@@ -54,12 +68,18 @@ public:
                  const infinicore::DataType &dtype,
                  const infinicore::Device &device);
 
-    infinicore::Tensor forward(const infinicore::Tensor &hidden_states) const;
+    infinicore::Tensor forward(const infinicore::Tensor &hidden_states,
+                              bool local_projection = false) const;
+    infinicore::Tensor forward_sequence_shard(const infinicore::Tensor &hidden_states,
+                                             size_t world_size, infinicclComm_t comm) const;
 
     void process_weights_after_loading() override;
     void reset_runtime_state() const override;
+    size_t release_sequence_weights() const;
 
 private:
+    mutable infinicore::Tensor sequence_gate_up_weight_;
+    mutable infinicore::Tensor sequence_down_weight_;
     std::shared_ptr<infinilm::layers::linear::GateUpParallelLinear> gate_up_proj_;
     INFINICORE_NN_MODULE(infinilm::layers::linear::RowParallelLinear, down_proj);
 };
@@ -113,7 +133,6 @@ public:
 
     infinicore::Tensor forward(const infinicore::Tensor &temb) const;
 
-    // Recomputed for each forward; batches communication, not weight matrices.
     static std::vector<infinicore::Tensor> forward_batch(
         const std::vector<std::shared_ptr<MiniMaxH3AdaLNProjection>> &projections,
         const infinicore::Tensor &temb);
@@ -124,6 +143,7 @@ private:
     infinicclComm_t communicator_;
     INFINICORE_NN_MODULE(infinilm::layers::linear::ColumnParallelLinear, linear);
 };
+
 
 class MiniMaxH3TransformerBlock : public infinicore::nn::Module {
 public:
@@ -143,7 +163,19 @@ public:
                                const std::shared_ptr<infinicore::nn::RoPE> &rope,
                                const infinicore::Tensor &position_ids,
                                const std::optional<infinicore::Tensor> &rotary_cos_sin_cache = std::nullopt,
-                               const std::optional<infinicore::Tensor> &prepared_modulation = std::nullopt) const;
+                               const std::optional<infinicore::Tensor> &prepared_modulation = std::nullopt,
+                               const std::optional<infinicore::Tensor> &packed_kv_lengths = std::nullopt,
+                               const MiniMaxH3RowShard *row_shard = nullptr,
+                              bool sequence_parallel_mlp = false,
+                               bool sequence_parallel_attention_output = false) const;
+
+    std::pair<size_t, size_t> sequence_output_weight_shape() const {
+        return attn_->sequence_output_weight_shape();
+    }
+
+    size_t release_sequence_weights() const {
+        return attn_->release_sequence_weights() + ff_->release_sequence_weights();
+    }
 
     const std::shared_ptr<MiniMaxH3AdaLNProjection> &adaln_projection() const {
         return adaln_proj_;
@@ -192,6 +224,8 @@ private:
     INFINICORE_NN_MODULE(infinilm::layers::linear::ReplicatedLinear, linear);
 };
 
+class OrderedGate;
+
 class MiniMaxH3Transformer : public infinilm::InfinilmModel {
 public:
     MiniMaxH3Transformer(std::shared_ptr<infinilm::config::ModelConfig> model_config,
@@ -205,6 +239,8 @@ private:
     infinicore::DataType dtype_;
     mutable std::optional<infinicore::Tensor> cached_text_embeddings_;
     mutable std::optional<int64_t> cached_text_cache_id_;
+    mutable std::shared_ptr<OrderedGate> ordered_gate_;
+    mutable infinicore::Tensor sequence_output_weights_;
 
     INFINICORE_NN_MODULE(infinilm::layers::linear::ReplicatedLinear, proj_in);
     INFINICORE_NN_MODULE(infinilm::layers::linear::ReplicatedLinear, audio_proj_in);

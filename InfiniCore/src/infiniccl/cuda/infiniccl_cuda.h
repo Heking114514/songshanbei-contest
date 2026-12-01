@@ -7,6 +7,8 @@
 #if (defined(ENABLE_NVIDIA_API) || defined(ENABLE_ILUVATAR_API) || defined(ENABLE_QY_API) || defined(ENABLE_HYGON_API) || defined(ENABLE_ALI_API)) && defined(ENABLE_CCL) && !defined(_WIN32)
 INFINICCL_DEVICE_API_IMPL(cuda)
 namespace infiniccl::cuda {
+infiniStatus_t hygonCommPrepareAll(infinicclComm_t *, int, const int *);
+infiniStatus_t hygonCommConnectAll(infinicclComm_t *, int, const int *);
 infiniStatus_t getUniqueId(infinicclUniqueId_t *unique_id);
 infiniStatus_t commInitRank(
     infinicclComm_t *comm,
@@ -39,6 +41,12 @@ infiniStatus_t recv(
 #else
 INFINICCL_DEVICE_API_NOOP(cuda)
 namespace infiniccl::cuda {
+inline infiniStatus_t hygonCommPrepareAll(infinicclComm_t *, int, const int *) {
+    return INFINI_STATUS_DEVICE_TYPE_NOT_SUPPORTED;
+}
+inline infiniStatus_t hygonCommConnectAll(infinicclComm_t *, int, const int *) {
+    return INFINI_STATUS_DEVICE_TYPE_NOT_SUPPORTED;
+}
 inline infiniStatus_t getUniqueId(infinicclUniqueId_t *) {
     return INFINI_STATUS_DEVICE_TYPE_NOT_SUPPORTED;
 }

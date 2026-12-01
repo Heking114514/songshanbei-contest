@@ -34,6 +34,18 @@ __INFINI_C __export infiniStatus_t infinicclCommInitAll(
     int ndevice,
     const int *device_ids);
 
+// Allocates stable Hygon rank handles. Call connect before any collective.
+__INFINI_C __export infiniStatus_t infinicclHygonCommPrepareAll(
+    infinicclComm_t *comms,
+    int ndevice,
+    const int *device_ids);
+
+// Fills native handles. The caller must join the connect thread before use or destruction.
+__INFINI_C __export infiniStatus_t infinicclHygonCommConnectAll(
+    infinicclComm_t *comms,
+    int ndevice,
+    const int *device_ids);
+
 __INFINI_C __export infiniStatus_t infinicclGetUniqueId(
     infinicclUniqueId_t *unique_id);
 

@@ -2,8 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import contextlib
-from concurrent.futures import ThreadPoolExecutor
 import importlib.metadata
 import json
 import os
@@ -15,8 +13,6 @@ import subprocess
 import sys
 import tarfile
 import time
-import zipfile
-from urllib.request import urlopen
 
 from h3_source_identity import source_identity
 
@@ -49,11 +45,32 @@ def verified(path, item):
     return path.is_file() and path.stat().st_size == item["size"]
 
 
+def predeployed_runtime():
+    configured = os.environ.get("H3_PREDEPLOY_ROOT")
+    if not configured:
+        return None
+    afs = Path(os.environ["IFAB_AFS_HOME"]).resolve()
+    root = Path(configured).resolve()
+    if root == afs or not root.is_relative_to(afs):
+        raise RuntimeError("Predeployed runtime must be inside personal AFS")
+    runtime = root / "runtime"
+    receipt = json.loads((runtime / "ready.json").read_text())
+    for name, expected in receipt["complete"].items():
+        path = runtime / name
+        if not path.resolve().is_relative_to(runtime) or not verified(path, {"size": expected}):
+            raise RuntimeError("Predeployed dependency is missing or incomplete: " + name)
+    return runtime
+
+
 def verify_assets(repo=REPO):
     manifest = json.loads((repo / "third_party/h3/manifest.json").read_text())
+    runtime = predeployed_runtime()
     for item in manifest["files"]:
-        path = repo / item["path"]
-        if not path.resolve().is_relative_to(repo.resolve()):
+        asset_root = repo
+        if runtime and item["size"] > 64 * 1024**2:
+            asset_root = runtime.parent / "delivery/submit_merge_modify"
+        path = asset_root / item["path"]
+        if not path.resolve().is_relative_to(asset_root.resolve()):
             raise RuntimeError("Asset path escapes source checkout")
         if not verified(path, item):
             raise RuntimeError("Missing or modified bundled dependency: " + item["path"])
@@ -77,49 +94,14 @@ def verify_packages(directory, lock):
             raise RuntimeError("Installed lock mismatch: " + row["name"])
 
 
-def fetch(item, directory):
-    name = item["filename"]
-    if Path(name).name != name:
-        raise RuntimeError("Invalid wheel filename")
-    path = Path(directory) / name
-    if verified(path, item):
-        print("WHEEL_REUSED", name, flush=True)
-        return path
-    partial = path.with_suffix(path.suffix + ".partial")
-    last_error = None
-    for attempt in range(3):
-        print("WHEEL_BEGIN", name, item["size"], "attempt", attempt + 1, flush=True)
-        try:
-            count = 0
-            last = time.monotonic()
-            with urlopen(item["url"], timeout=30) as response, partial.open("wb") as out:
-                while block := response.read(256 * 1024):
-                    count += len(block)
-                    if count > item["size"]:
-                        raise RuntimeError("Wheel exceeded locked size")
-                    out.write(block)
-                    if time.monotonic() - last >= 10:
-                        print("WHEEL_BYTES", name, count, item["size"], flush=True)
-                        last = time.monotonic()
-            if not verified(partial, item):
-                raise RuntimeError("Wheel size mismatch: " + name)
-            os.replace(partial, path)
-            print("WHEEL_COMPLETE", name, flush=True)
-            return path
-        except (OSError, RuntimeError) as error:
-            last_error = error
-            print("WHEEL_RETRY", name, type(error).__name__, flush=True)
-    raise RuntimeError("Could not fetch locked wheel " + name) from last_error
-
-
 def run(argv, **kwargs):
     print("RUN", " ".join(map(str, argv)), flush=True)
     subprocess.run(list(map(str, argv)), check=True, **kwargs)
 
 
 def platform_info():
-    if sys.version_info[:2] != (3, 11) or sys.platform != "linux":
-        raise RuntimeError("Requires platform CPython 3.11 on Linux")
+    if sys.version_info[:3] != (3, 11, 9) or sys.platform != "linux":
+        raise RuntimeError("Requires platform CPython 3.11.9 on Linux")
     if platform.machine() != "x86_64":
         raise RuntimeError("Requires Linux x86_64")
     import torch
@@ -194,15 +176,19 @@ def prepare(work):
     info = platform_info()
     manifest = verify_assets()
     lock = json.loads(LOCK.read_text())
-    key = json.dumps(dict(platform=info,
+    runtime = predeployed_runtime()
+    packages = runtime / "python" if runtime else work / "python"
+    identity = dict(platform=info,
         wheels=[{k: row[k] for k in ("name", "version", "filename", "size")} for row in lock["wheels"]],
-        assets=[{k: row[k] for k in ("path", "size")} for row in manifest["files"]]),
-        sort_keys=True, separators=(",", ":"))
+        assets=[{k: row[k] for k in ("path", "size")} for row in manifest["files"]])
+    if runtime:
+        identity["predeployed_runtime"] = str(runtime)
+    key = json.dumps(identity, sort_keys=True, separators=(",", ":"))
     ready = work / "prepared.json"
     if ready.exists():
         previous = json.loads(ready.read_text())
         if previous["key"] != key:
-            if previous.get("integrity") == "presence_and_size" or previous["platform"] != info:
+            if runtime or previous.get("integrity") == "presence_and_size" or previous["platform"] != info:
                 raise RuntimeError("Environment lock/platform changed; use a new dedicated work directory")
             # Migrate an old hash receipt using platform and installed version checks.
             # This keeps the already installed environment for incremental retries.
@@ -214,11 +200,10 @@ def prepare(work):
     venv = work / "venv"
     if not (venv / "bin/python3").exists():
         run([sys.executable, "-m", "venv", "--without-pip", "--system-site-packages", venv])
-    python = venv / "bin/python3"
     marker = work / "python/.h3-lock"
-    if not marker.exists() or marker.read_text().strip() != key:
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            paths = list(pool.map(lambda row: fetch(row, downloads), lock["wheels"]))
+    if not runtime and (not marker.exists() or marker.read_text().strip() != key):
+        stage_wheels(work, os.environ.get("H3_WHEELHOUSE", REPO / "third_party/offline-wheels"))
+        paths = [downloads / row["filename"] for row in lock["wheels"]]
         # A validated install is promoted atomically, including its marker.
         # An interrupted staging install is retained for diagnosis and never reused.
         if (work / "python").exists():
@@ -233,19 +218,21 @@ def prepare(work):
         wheel = next(row for row in manifest["files"] if row["path"].endswith(".whl"))
         lines.append("flagtree @ " + (REPO / wheel["path"]).as_uri())
         requirements.write_text("\n".join(lines) + "\n")
-        run([python, REPO / "scripts/h3_pip.py", "install", "--no-index", "--no-deps",
-             "--no-compile", "--upgrade", "--target", stage,
+        # Run pip without site imports. The inference venv can still import platform Torch.
+        run([sys.executable, "-IS", REPO / "scripts/h3_pip.py", "--isolated",
+             "install", "--no-index", "--no-deps", "--no-cache-dir",
+             "--no-compile", "--ignore-installed", "--target", stage,
              "-r", requirements])
         verify_packages(stage, lock)
         (stage / ".h3-lock").write_text(key + "\n")
         os.replace(stage, work / "python")
-    verify_packages(work / "python", lock)
+    verify_packages(packages, lock)
     wrapper = work / "clang-hcu"
     shutil.copyfile(REPO / "scripts/h3_clang.sh", wrapper)
     wrapper.chmod(0o755)
-    toolchain = work / "toolchain"
+    toolchain = runtime / "toolchain" if runtime else work / "toolchain"
     archive = REPO / "third_party/h3/hcu-jit-clang18-minimal.tar.gz"
-    if not (toolchain / ".verified").exists():
+    if not runtime and not (toolchain / ".verified").exists():
         toolchain.mkdir(exist_ok=True)
         with tarfile.open(archive) as bundle:
             bundle.extractall(toolchain, filter="data")
@@ -253,7 +240,8 @@ def prepare(work):
         binary = toolchain / "bin" / name
         if not binary.is_file() or binary.stat().st_size != size:
             raise RuntimeError("Missing or wrong-size JIT binary: " + str(binary))
-    (toolchain / ".verified").write_text(str(archive.stat().st_size))
+    if not runtime:
+        (toolchain / ".verified").write_text(str(archive.stat().st_size))
     version, tool_kind = prepare_xmake(work, manifest)
     atomic_json(ready, dict(key=key, platform=info, wheel_count=len(lock["wheels"]),
                            prepared_at=time.time(), integrity="presence_and_size", lock_bytes=LOCK.stat().st_size,
@@ -270,12 +258,13 @@ def file_metadata(path):
 def config_key(component):
     source = REPO / component
     names = ("INFINI_ROOT", "PYTHON_INCLUDE", "PYBIND11_INCLUDE", "INFINILM_CXX11_ABI",
-             "INFINICORE_TORCH_DIR", "HYGON_CUDA_HOME", "HYGON_ARCH", "DTK_ROOT")
+             "INFINICORE_TORCH_DIR", "INFINILM_INFINICORE_INCLUDE", "INFINILM_H3_ONLY",
+             "HYGON_CUDA_HOME", "HYGON_ARCH", "DTK_ROOT", "H3_DTK_NVCC", "H3_DTK_NVCC_WRAPPER")
     prepared = Path(os.environ.get("H3_REPRO_WORK", str(REPO / ".h3-reproduction"))) / "prepared.json"
     data = {"source": str(source), "python": sys.executable,
             "platform_lock": json.loads(prepared.read_text())["key"] if prepared.is_file() else None,
             "compiler_env": {n: os.environ.get(n) for n in
-                             ("CC", "CXX", "CFLAGS", "CXXFLAGS", "LDFLAGS", "XMAKE_PROGRAM_DIR")},
+                             ("CC", "CXX", "CFLAGS", "CXXFLAGS", "LDFLAGS", "ROCM_PATH", "HIP_PATH", "XMAKE_PROGRAM_DIR")},
             "xmake_metadata": file_metadata(shutil.which("xmake")) if shutil.which("xmake") else None,
             "settings": {n: os.environ.get(n) for n in names},
             "xmake": shutil.which("xmake"),
@@ -289,10 +278,13 @@ def config_key(component):
 def audit(work, output):
     work = Path(work).resolve()
     lock = json.loads(LOCK.read_text())
-    verify_packages(work / "python", lock)
+    runtime = predeployed_runtime()
+    packages = runtime / "python" if runtime else work / "python"
+    verify_packages(packages, lock)
     import importlib
     modules = {}
     for name in ("torch", "transformers", "diffusers", "torchvision", "av", "triton",
+                 "attr", "h2.config",
                  "ninetoothed", "infinicore", "infinilm"):
         module = importlib.import_module(name)
         origin = Path(module.__file__).resolve()
@@ -302,7 +294,7 @@ def audit(work, output):
             allowed = REPO / {"ninetoothed": "ninetoothed", "infinicore": "InfiniCore",
                               "infinilm": "InfiniLM"}[name]
         else:
-            allowed = work / "python"
+            allowed = packages.resolve()
         if not origin.is_relative_to(allowed):
             raise RuntimeError("Unexpected package origin: " + name + " " + str(origin))
         modules[name] = dict(path=str(origin), version=getattr(module, "__version__", None))
@@ -328,11 +320,41 @@ def audit(work, output):
         native[name] = dict(path=str(path), bytes=path.stat().st_size)
     # Check the libraries actually mapped by this process, not just Python files.
     libraries = {}
-    for line in Path("/proc/self/maps").read_text().splitlines():
-        fields = line.split(maxsplit=5)
-        if len(fields) != 6 or not fields[5].startswith("/"):
+    try:
+        mappings = Path("/proc/self/maps").read_text().splitlines()
+    except PermissionError:
+        import ctypes
+
+        class DlPhdrInfo(ctypes.Structure):
+            _fields_ = [("address", ctypes.c_void_p), ("name", ctypes.c_char_p)]
+
+        loaded = []
+        visitor_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(DlPhdrInfo),
+                                        ctypes.c_size_t, ctypes.c_void_p)
+
+        @visitor_type
+        def visit(info, size, data):
+            if size >= ctypes.sizeof(DlPhdrInfo) and info.contents.name:
+                loaded.append(os.fsdecode(info.contents.name))
+            return 0
+
+        iterate = ctypes.CDLL(None).dl_iterate_phdr
+        iterate.argtypes = [visitor_type, ctypes.c_void_p]
+        iterate.restype = ctypes.c_int
+        if iterate(visit, None) != 0:
+            raise RuntimeError("dl_iterate_phdr could not enumerate loaded libraries")
+        library_probe = "dl_iterate_phdr"
+    else:
+        loaded = [fields[5] for fields in (line.split(maxsplit=5) for line in mappings)
+                  if len(fields) == 6]
+        library_probe = "proc_self_maps"
+
+    print("H3_LOADED_LIBRARY_PROBE", library_probe, flush=True)
+    for mapped in loaded:
+        path = Path(mapped)
+        if not path.is_absolute():
             continue
-        path = Path(fields[5]).resolve()
+        path = path.resolve()
         if path.name.startswith(("libinfini", "_infinicore", "_infinilm")):
             if not (path.is_relative_to(work / "install") or path.is_relative_to(REPO)):
                 raise RuntimeError("Loaded an older native library: " + str(path))
@@ -341,14 +363,15 @@ def audit(work, output):
         raise RuntimeError("No native H3 libraries found in process mappings")
     identity = source_identity(REPO)
     provenance = {str(p.relative_to(REPO)): p.stat().st_size for p in
-                  [*sorted((REPO / "scripts").glob("h3_*")), REPO / "scripts/reproduce_h3.sh",
-                   REPO / "scripts/build_hygon.sh", REPO / "scripts/run_h3_compare.sh",
+                  [*sorted((REPO / "scripts").glob("h3_*")), REPO / "scripts/build_hygon.sh",
+                   REPO / "run_submission.sh",
                    REPO / "InfiniLM/examples/minimax_h3_compare.py",
                    REPO / "inputs/first_frame.png"] if p.is_file()}
     atomic_json(output, dict(passed=True, time=time.time(), source_root=str(REPO),
                              head=identity["git_head"], worktree_status=identity["git_status"],
                              source_identity=identity, source_sizes=provenance,
                              modules=modules, native=native, loaded_libraries=libraries,
+                             loaded_library_probe=library_probe,
                              lock_bytes=LOCK.stat().st_size, assets_bytes=ASSETS.stat().st_size,
                              python_include=sysconfig.get_path("include")))
     print("H3_REPRO_ORIGINS_OK", output, flush=True)
@@ -369,54 +392,29 @@ def rebase_cache(work):
             children[name] = str(child.resolve())
         updates.append((path, data))
     if not updates:
-        raise RuntimeError("No JIT cache groups; complete single-GPU jit/smoke first")
+        raise RuntimeError("No JIT cache groups under the requested work directory")
     for path, data in updates:
         atomic_json(path, data)
     print("H3_JIT_GROUPS_REBASED", len(updates), flush=True)
 
 
 
-WHEEL_ZIP = "h3-offline-wheels-linux-cp311.zip"
-
-
 def wheel_input(wheelhouse, rows):
-    """Validate an unpacked directory or the release ZIP without content hashes."""
+    """Validate individual locked wheel files without content hashes."""
     path = Path(wheelhouse).resolve()
+    if not path.is_dir():
+        raise RuntimeError("Offline wheels must be a directory of individual .whl files: "
+                           "use third_party/offline-wheels/ from the source checkout")
     for row in rows:
         if Path(row["filename"]).name != row["filename"]:
             raise RuntimeError("Unsafe wheel filename")
-    if not path.exists() and path.name == "offline-wheels":
-        path = path.parent / WHEEL_ZIP
-    if path.is_dir() and not any(path.glob("*.whl")) and (path.parent / WHEEL_ZIP).is_file():
-        path = path.parent / WHEEL_ZIP
-    if path.is_dir():
-        for row in rows:
-            if not verified(path / row["filename"], row):
-                raise RuntimeError("Missing/wrong-size offline wheel: " + row["filename"])
-        return path, False
-    if not path.is_file() or path.suffix.lower() != ".zip":
-        raise RuntimeError("Put " + WHEEL_ZIP + " beside run_submission.sh, "
-                           "or provide a complete offline-wheels directory")
-    expected = {"offline-wheels/" + row["filename"]: row for row in rows}
-    seen = set()
-    with zipfile.ZipFile(path) as bundle:
-        for member in bundle.infolist():
-            if member.is_dir() and member.filename == "offline-wheels/":
-                continue
-            if (member.filename not in expected or member.filename in seen
-                    or member.is_dir() or member.flag_bits & 1
-                    or (member.external_attr >> 16) & 0o170000 == 0o120000):
-                raise RuntimeError("Unexpected/unsafe wheel ZIP member: " + member.filename)
-            if member.file_size != expected[member.filename]["size"]:
-                raise RuntimeError("Wrong-size wheel ZIP member: " + member.filename)
-            seen.add(member.filename)
-    if seen != expected.keys():
-        raise RuntimeError("Wheel ZIP is missing locked files: " + ", ".join(sorted(expected.keys() - seen)))
-    return path, True
+        if not verified(path / row["filename"], row):
+            raise RuntimeError("Missing/wrong-size offline wheel: " + row["filename"])
+    return path
 
 
 def stage_wheels(work, wheelhouse, repo=None):
-    """Install ZIP members directly on node storage, retaining size-complete files."""
+    """Copy locked wheels to node storage, retaining size-complete files."""
     repo = REPO if repo is None else Path(repo)
     work = check_node_path(work, os.environ.get("IFAB_AFS_HOME"))
     rows = json.loads((repo / "requirements/h3_linux_cp311.lock.json").read_text())["wheels"]
@@ -424,24 +422,18 @@ def stage_wheels(work, wheelhouse, repo=None):
     if all(verified(dest / row["filename"], row) for row in rows):
         print("WHEEL_PRESTAGED_ALL", len(rows), flush=True)
         return
-    source, zipped = wheel_input(wheelhouse, rows)
+    source = wheel_input(wheelhouse, rows)
     dest.mkdir(parents=True, exist_ok=True)
-    with (zipfile.ZipFile(source) if zipped else contextlib.nullcontext()) as bundle:
-        for index, row in enumerate(rows, 1):
-            target = dest / row["filename"]
-            if not verified(target, row):
-                partial = target.with_suffix(target.suffix + ".offline-partial")
-                print("WHEEL_EXTRACT_BEGIN" if zipped else "WHEEL_COPY_BEGIN",
-                      index, len(rows), target.name, row["size"], flush=True)
-                if zipped:
-                    with bundle.open("offline-wheels/" + row["filename"]) as incoming, partial.open("wb") as out:
-                        shutil.copyfileobj(incoming, out, 1024 * 1024)
-                else:
-                    shutil.copy2(source / row["filename"], partial)
-                if not verified(partial, row):
-                    raise RuntimeError("Offline wheel copy size mismatch: " + row["filename"])
-                partial.replace(target)
-            print("WHEEL_OFFLINE_COMPLETE", index, len(rows), target.name, flush=True)
+    for index, row in enumerate(rows, 1):
+        target = dest / row["filename"]
+        if not verified(target, row):
+            partial = target.with_suffix(target.suffix + ".offline-partial")
+            print("WHEEL_COPY_BEGIN", index, len(rows), target.name, row["size"], flush=True)
+            shutil.copy2(source / row["filename"], partial)
+            if not verified(partial, row):
+                raise RuntimeError("Offline wheel copy size mismatch: " + row["filename"])
+            partial.replace(target)
+        print("WHEEL_OFFLINE_COMPLETE", index, len(rows), target.name, flush=True)
 
 
 def main():

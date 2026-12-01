@@ -9,6 +9,14 @@ import time
 
 
 
+def validate_model_path(model_path, task="fl2va"):
+    checkpoint = {"fl2va": "FL2VA", "ref2va": "Ref2VA"}[task]
+    for child in (checkpoint, "diffusers"):
+        directory = model_path / child
+        if not directory.is_dir():
+            raise RuntimeError(f"Missing shared model directory: {directory}")
+
+
 def gpu_check(expected=None):
     mode = os.environ.get("H3_GPU_CHECK_MODE", "compute")
     if mode not in ("compute", "inventory"):
@@ -16,6 +24,10 @@ def gpu_check(expected=None):
     expected = int(os.environ.get("H3_EXPECTED_GPUS", "8")) if expected is None else expected
     if expected < 1:
         raise ValueError("Expected GPU count must be positive")
+    selected = os.environ.get("H3_RUN_GPUS")
+    ordinals = [int(index) for index in selected.split(",")] if selected else list(range(expected))
+    if len(ordinals) != expected:
+        raise ValueError("Selected GPU count differs from the expected count")
     hip = ctypes.CDLL("/opt/dtk/lib/libamdhip64.so")
     hip.hipGetDeviceCount.argtypes = [ctypes.POINTER(ctypes.c_int)]
     hip.hipGetDeviceCount.restype = ctypes.c_int
@@ -25,13 +37,13 @@ def gpu_check(expected=None):
     rc = hip.hipGetDeviceCount(ctypes.byref(count))
     message = hip.hipGetErrorString(rc)
     print("DIRECT_HIP", rc, message.decode() if message else "", count.value, flush=True)
-    if rc != 0 or count.value != expected:
-        raise RuntimeError(f"HIP must see exactly {expected} GPU(s) before any model is loaded")
+    if rc != 0 or any(not 0 <= index < count.value for index in ordinals):
+        raise RuntimeError(f"HIP sees {count.value} GPU(s), requested ordinals {ordinals}")
     import torch
-    if not torch.version.hip or torch.cuda.device_count() != expected:
-        raise RuntimeError(f"Platform HIP Torch must see exactly {expected} GPU(s)")
+    if not torch.version.hip or torch.cuda.device_count() != count.value:
+        raise RuntimeError("Platform HIP Torch must agree with the HIP device inventory")
     devices = []
-    for index in range(expected):
+    for index in ordinals:
         with torch.cuda.device(index):
             if mode == "compute":
                 a = torch.ones((64, 64), device=f"cuda:{index}", dtype=torch.bfloat16)
@@ -49,22 +61,9 @@ def gpu_check(expected=None):
     return dict(torch=torch.__version__, hip=torch.version.hip, devices=devices, gpu_check_mode=mode)
 
 
-def bf16_math():
-    import torch
-    torch.backends.cuda.enable_flash_sdp(False)
-    torch.backends.cuda.enable_mem_efficient_sdp(False)
-    torch.backends.cuda.enable_math_sdp(True)
-    torch.backends.cuda.allow_fp16_bf16_reduction_math_sdp(True)
-    if (torch.backends.cuda.flash_sdp_enabled()
-            or torch.backends.cuda.mem_efficient_sdp_enabled()
-            or not torch.backends.cuda.math_sdp_enabled()
-            or not torch.backends.cuda.fp16_bf16_reduction_math_sdp_allowed()):
-        raise RuntimeError("BF16 math SDPA settings did not take effect")
-
-
-def run_preflight(source_root, model_path, first_frame, output, expected_gpus):
-    source_root, model_path, first_frame, output = map(
-        Path, (source_root, model_path, first_frame, output))
+def run_preflight(source_root, model_path, first_frame, output, expected_gpus, *, task="fl2va"):
+    source_root, model_path, output = map(Path, (source_root, model_path, output))
+    first_frame = Path(first_frame) if first_frame is not None else None
     result = dict(passed=False, time=time.time(), source_root=str(source_root),
                   visible_devices={name: os.environ.get(name) for name in (
                       "CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES",
@@ -74,17 +73,17 @@ def run_preflight(source_root, model_path, first_frame, output, expected_gpus):
         official = source / "InfiniLM/examples/minimax_h3_compare.py"
         if not official.is_file() or official.stat().st_size == 0:
             raise RuntimeError("Missing or empty official comparator: " + str(official))
-        if not first_frame.is_file() or first_frame.stat().st_size == 0:
-            raise RuntimeError("Missing or empty input image: " + str(first_frame))
-        for child in ("FL2VA", "diffusers"):
-            if not (model_path / child).is_dir():
-                raise RuntimeError("Missing shared model directory: " + child)
+        validate_model_path(model_path, task)
+        if first_frame is None and task == "fl2va":
+            raise RuntimeError("Missing FL2VA first frame")
+        if first_frame is not None:
+            if not first_frame.is_file() or first_frame.stat().st_size == 0:
+                raise RuntimeError("Missing or empty input image: " + str(first_frame))
+            from PIL import Image
+            with Image.open(first_frame) as im:
+                im.load()
+                result["input_size"] = list(im.size)
         result.update(gpu_check(expected_gpus))
-        bf16_math()
-        from PIL import Image
-        with Image.open(first_frame) as im:
-            im.load()
-            result["input_size"] = list(im.size)
         import numpy as np
         from skimage.metrics import structural_similarity
         probe = np.zeros((8, 8, 3), dtype=np.uint8)
@@ -105,7 +104,7 @@ def run_preflight(source_root, model_path, first_frame, output, expected_gpus):
                 if not Path(module.__file__).resolve().is_relative_to(expected_root.resolve()):
                     raise RuntimeError(name + " was imported from a different checkout")
         result.update(passed=True, integrity="presence_size_and_decode",
-                      attention="math_bf16", packages=versions)
+                      packages=versions)
         print("H3_COMPARE_PREFLIGHT_OK", flush=True)
     except BaseException as error:
         result["error"] = repr(error)

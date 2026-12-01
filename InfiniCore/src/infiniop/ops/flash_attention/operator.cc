@@ -2,13 +2,13 @@
 #include "../../handle.h"
 #include "infiniop/ops/flash_attention.h"
 
-#if defined(ENABLE_NINETOOTHED)
-#if defined(ENABLE_NVIDIA_API)
+#if (defined(ENABLE_NINETOOTHED) || defined(ENABLE_H3_NINETOOTHED))
+#if defined(ENABLE_NVIDIA_API) || defined(ENABLE_HYGON_API)
 #include "ninetoothed/descriptor.h"
 #endif
 #endif
 
-__INFINI_C infiniStatus_t infiniopCreateFlashAttentionDescriptor(
+static infiniStatus_t createFlashAttentionDescriptor(
     infiniopHandle_t handle,
     infiniopFlashAttentionDescriptor_t *desc_ptr,
     infiniopTensorDescriptor_t out_desc,
@@ -17,7 +17,8 @@ __INFINI_C infiniStatus_t infiniopCreateFlashAttentionDescriptor(
     infiniopTensorDescriptor_t v_desc,
     infiniopTensorDescriptor_t total_kv_len,
     float scale,
-    char is_causal) {
+    char is_causal,
+    bool full_kv) {
 
 #define CREATE(CASE, NAMESPACE)                                                        \
     case CASE:                                                                         \
@@ -30,13 +31,16 @@ __INFINI_C infiniStatus_t infiniopCreateFlashAttentionDescriptor(
             v_desc,                                                                    \
             total_kv_len,                                                              \
             scale,                                                                     \
-            is_causal);
+            is_causal, full_kv);
 
     switch (handle->device) {
 
-#if defined(ENABLE_NINETOOTHED)
+#if (defined(ENABLE_NINETOOTHED) || defined(ENABLE_H3_NINETOOTHED))
 #if defined(ENABLE_NVIDIA_API)
         CREATE(INFINI_DEVICE_NVIDIA, ninetoothed);
+#endif
+#if defined(ENABLE_HYGON_API)
+        CREATE(INFINI_DEVICE_HYGON, ninetoothed);
 #endif
 #endif
 #if defined(ENABLE_ASCEND)
@@ -46,6 +50,34 @@ __INFINI_C infiniStatus_t infiniopCreateFlashAttentionDescriptor(
         return INFINI_STATUS_DEVICE_TYPE_NOT_SUPPORTED;
     }
 #undef CREATE
+}
+
+__INFINI_C infiniStatus_t infiniopCreateFlashAttentionDescriptor(
+    infiniopHandle_t handle,
+    infiniopFlashAttentionDescriptor_t *desc_ptr,
+    infiniopTensorDescriptor_t out_desc,
+    infiniopTensorDescriptor_t q_desc,
+    infiniopTensorDescriptor_t k_desc,
+    infiniopTensorDescriptor_t v_desc,
+    infiniopTensorDescriptor_t total_kv_len,
+    float scale,
+    char is_causal) {
+    return createFlashAttentionDescriptor(handle, desc_ptr, out_desc, q_desc, k_desc,
+                                          v_desc, total_kv_len, scale, is_causal, false);
+}
+
+__INFINI_C infiniStatus_t infiniopCreateFlashAttentionFullKVDescriptor(
+    infiniopHandle_t handle,
+    infiniopFlashAttentionDescriptor_t *desc_ptr,
+    infiniopTensorDescriptor_t out_desc,
+    infiniopTensorDescriptor_t q_desc,
+    infiniopTensorDescriptor_t k_desc,
+    infiniopTensorDescriptor_t v_desc,
+    infiniopTensorDescriptor_t total_kv_len,
+    float scale,
+    char is_causal) {
+    return createFlashAttentionDescriptor(handle, desc_ptr, out_desc, q_desc, k_desc,
+                                          v_desc, total_kv_len, scale, is_causal, true);
 }
 
 __INFINI_C infiniStatus_t infiniopGetFlashAttentionWorkspaceSize(
@@ -60,9 +92,12 @@ __INFINI_C infiniStatus_t infiniopGetFlashAttentionWorkspaceSize(
 
     switch (desc->device_type) {
 
-#if defined(ENABLE_NINETOOTHED)
+#if (defined(ENABLE_NINETOOTHED) || defined(ENABLE_H3_NINETOOTHED))
 #if defined(ENABLE_NVIDIA_API)
         GET_SIZE(INFINI_DEVICE_NVIDIA, ninetoothed);
+#endif
+#if defined(ENABLE_HYGON_API)
+        GET_SIZE(INFINI_DEVICE_HYGON, ninetoothed);
 #endif
 #endif
     default:
@@ -90,9 +125,12 @@ __INFINI_C infiniStatus_t infiniopFlashAttention(
 
     switch (desc->device_type) {
 
-#if defined(ENABLE_NINETOOTHED)
+#if (defined(ENABLE_NINETOOTHED) || defined(ENABLE_H3_NINETOOTHED))
 #if defined(ENABLE_NVIDIA_API)
         CALCULATE(INFINI_DEVICE_NVIDIA, ninetoothed);
+#endif
+#if defined(ENABLE_HYGON_API)
+        CALCULATE(INFINI_DEVICE_HYGON, ninetoothed);
 #endif
 #endif
     default:
@@ -112,9 +150,12 @@ __INFINI_C infiniStatus_t infiniopDestroyFlashAttentionDescriptor(
 
     switch (desc->device_type) {
 
-#if defined(ENABLE_NINETOOTHED)
+#if (defined(ENABLE_NINETOOTHED) || defined(ENABLE_H3_NINETOOTHED))
 #if defined(ENABLE_NVIDIA_API)
         DESTROY(INFINI_DEVICE_NVIDIA, ninetoothed);
+#endif
+#if defined(ENABLE_HYGON_API)
+        DESTROY(INFINI_DEVICE_HYGON, ninetoothed);
 #endif
 #endif
     default:

@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import argparse
+import os
 import functools
 import gc
 import json
 import re
 import time
 from collections import defaultdict
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Iterator, Sequence
 
 import numpy as np
@@ -24,6 +27,8 @@ from diffusers.modular_pipelines.minimax_h3 import (
     MiniMaxH3ImageReference,
     MiniMaxH3VideoReference,
 )
+from diffusers.modular_pipelines.modular_pipeline import PipelineState
+from diffusers.modular_pipelines.minimax_h3.modular_blocks_minimax_h3 import MiniMaxH3DecodeStep
 from diffusers.utils import load_image
 from diffusers.utils.export_utils import encode_video
 from infinilm.multimodal.audio_kernels import (
@@ -34,8 +39,9 @@ from infinilm.multimodal.minimax_h3 import (
     MiniMaxH3ConditionEncoder,
     MiniMaxH3DiffusersAdapter,
     MiniMaxH3TransformerRunner,
+    create_local_tp_group,
+    prepare_hygon_blas,
 )
-from infinilm.multimodal.video_postprocess import install_video_postprocess
 from infinilm.multimodal.minimax_h3_vae_parallel import install_parallel_vae_decode
 from safetensors.torch import load_file
 from transformers import Qwen3VLForConditionalGeneration
@@ -48,9 +54,11 @@ class TimingReport:
     """Collect comparable wall-clock timings for both model backends."""
 
     DISPLAY_ORDER = (
+        "model.load_wall",
         "model.pipeline_create",
         "model.condition_encoder_create_and_load",
         "model.transformer_create_and_load",
+        "model.vae_load_and_transfer",
         "model.remaining_components_create_and_load",
         "input.files_and_references",
         "input.arguments",
@@ -59,7 +67,9 @@ class TimingReport:
         "input.audio_vae_encode",
         "compute.h3_transformer",
         "output.video_vae_decode",
+        "output.audio_vae_place",
         "output.audio_vae_decode",
+        "output.pack_video_rgb",
         "generation.pipeline_total",
         "output.media_encode",
         "total.end_to_end",
@@ -68,6 +78,7 @@ class TimingReport:
     def __init__(self, cuda_devices: Sequence[int]) -> None:
         self.cuda_devices = tuple(dict.fromkeys(cuda_devices))
         self.values: dict[str, list[float]] = defaultdict(list)
+        self.intervals: dict[str, list[tuple[float, float]]] = defaultdict(list)
 
     def synchronize(self) -> None:
         if not torch.cuda.is_available():
@@ -85,7 +96,9 @@ class TimingReport:
         finally:
             if synchronize:
                 self.synchronize()
-            self.values[name].append(time.perf_counter() - started)
+            ended = time.perf_counter()
+            self.intervals[name].append((started, ended))
+            self.values[name].append(ended - started)
 
     def total(self, name: str) -> float:
         return sum(self.values.get(name, ()))
@@ -105,17 +118,21 @@ class TimingReport:
                 suffix = " (0 calls)"
             print(f"  {name:<38} {total:9.3f} s{suffix}")
 
-        measured_compute = sum(
-            self.total(name)
-            for name in (
-                "compute.condition_encoder",
-                "compute.h3_transformer",
-                "input.video_vae_encode",
-                "input.audio_vae_encode",
-                "output.video_vae_decode",
-                "output.audio_vae_decode",
-            )
+        components = (
+            "compute.condition_encoder",
+            "compute.h3_transformer",
+            "input.video_vae_encode",
+            "input.audio_vae_encode",
+            "output.video_vae_decode",
+            "output.audio_vae_decode",
+            "output.pack_video_rgb",
         )
+        measured_compute = 0.0
+        last_end = 0.0
+        for start, end in sorted(interval for name in components for interval in self.intervals[name]):
+            # Video and audio stages can overlap on different GPUs.
+            measured_compute += max(0.0, end - max(last_end, start))
+            last_end = max(last_end, end)
         residual = max(0.0, pipeline_total - measured_compute)
         print(f"  {'pipeline.other_preprocess_scheduler':<38} {residual:9.3f} s")
 
@@ -127,13 +144,23 @@ class ComponentProfiler:
         self.report = report
         self._originals: list[tuple[Any, str, Any]] = []
 
-    def wrap(self, owner: Any, method_name: str, timing_name: str) -> None:
+    def wrap(self, owner: Any, method_name: str, timing_name: str,
+             *, cuda_devices: Sequence[int] | None = None) -> None:
         original = getattr(owner, method_name)
 
         @functools.wraps(original)
         def timed(*args: Any, **kwargs: Any) -> Any:
-            with self.report.measure(timing_name, synchronize=True):
-                return original(*args, **kwargs)
+            if cuda_devices is None:
+                with self.report.measure(timing_name, synchronize=True):
+                    return original(*args, **kwargs)
+            for device in cuda_devices:
+                torch.cuda.synchronize(device)
+            with self.report.measure(timing_name):
+                try:
+                    return original(*args, **kwargs)
+                finally:
+                    for device in cuda_devices:
+                        torch.cuda.synchronize(device)
 
         self._originals.append((owner, method_name, original))
         setattr(owner, method_name, timed)
@@ -151,14 +178,18 @@ def install_component_profilers(
     transformer: Any,
     vae: Any,
     audio_vae: Any,
+    async_audio: bool = False,
+    video_devices: Sequence[int] = (),
 ) -> ComponentProfiler:
     profiler = ComponentProfiler(report)
     profiler.wrap(text_encoder.model, "forward", "compute.condition_encoder")
     profiler.wrap(transformer, "forward", "compute.h3_transformer")
     profiler.wrap(vae, "encode", "input.video_vae_encode")
     profiler.wrap(audio_vae, "encode", "input.audio_vae_encode")
-    profiler.wrap(vae, "decode", "output.video_vae_decode")
-    profiler.wrap(audio_vae, "decode", "output.audio_vae_decode")
+    profiler.wrap(vae, "decode", "output.video_vae_decode",
+                  cuda_devices=video_devices if async_audio else None)
+    if not async_audio:
+        profiler.wrap(audio_vae, "decode", "output.audio_vae_decode")
     return profiler
 
 
@@ -442,7 +473,10 @@ def load_pipeline(
     else:
         print(f"[model] InfiniLM TP devices: {devices}")
 
-    with timings.measure("model.pipeline_create", synchronize=True):
+    concurrent_init = bool(
+        not legacy and task == "fl2va" and torch.version.hip and len(devices) > 1
+    )
+    with timings.measure("model.pipeline_create", synchronize=not concurrent_init):
         pipe = ModularPipeline.from_pretrained(
             str(paths.modular_dir), local_files_only=True
         )
@@ -481,21 +515,74 @@ def load_pipeline(
                 )
         install_legacy_output_device_hooks(transformer)
     else:
-        with timings.measure(
-            "model.condition_encoder_create_and_load", synchronize=True
-        ):
-            text_encoder = MiniMaxH3ConditionEncoder(
-                paths.partition_dir / "text_encoder",
-                dtype=DTYPE,
-                tp_device_ids=devices,
-            )
-        with timings.measure("model.transformer_create_and_load", synchronize=True):
-            runner = MiniMaxH3TransformerRunner(
-                paths.partition_dir / "transformer",
-                device="nvidia",
-                tp_device_ids=devices,
-            )
-            transformer = MiniMaxH3DiffusersAdapter(runner, dtype=DTYPE)
+        # Rank workers drain their weight streams before returning. The final
+        # pipeline synchronization also covers any outstanding Torch VAE copies.
+        def load_condition_encoder(local_tp_group=None):
+            with timings.measure(
+                "model.condition_encoder_create_and_load", synchronize=not concurrent_init
+            ):
+                return MiniMaxH3ConditionEncoder(
+                    paths.partition_dir / "text_encoder",
+                    dtype=DTYPE,
+                    tp_device_ids=devices,
+                    concurrent_init=concurrent_init,
+                    local_tp_group=local_tp_group,
+                )
+
+        def load_transformer(local_tp_group=None):
+            with timings.measure(
+                "model.transformer_create_and_load", synchronize=not concurrent_init
+            ):
+                runner = MiniMaxH3TransformerRunner(
+                    paths.partition_dir / "transformer",
+                    device="nvidia",
+                    tp_device_ids=devices,
+                    concurrent_init=concurrent_init,
+                    local_tp_group=local_tp_group,
+                )
+                return MiniMaxH3DiffusersAdapter(runner, dtype=DTYPE)
+
+        if concurrent_init:
+            # Load the VAEs on CPU while the independent native engines initialize.
+            # Only this thread updates the pipeline's component registry.
+            # The conditioning and denoising forwards are sequential and
+            # use the same ordered TP devices.
+            def connect_tp():
+                local_group = create_local_tp_group(devices)
+                local_group.wait_until_ready()
+                return local_group
+
+            with ThreadPoolExecutor(max_workers=4) as loader:
+                # Connect during the CPU VAE load. Submit device transfers and
+                # BLAS work together once the shared communicator is ready.
+                group = loader.submit(connect_tp)
+                condition = loader.submit(lambda: load_condition_encoder(group.result()))
+                denoiser = loader.submit(lambda: load_transformer(group.result()))
+
+                def warm_blas_after_connection():
+                    group.result()
+                    prepare_hygon_blas(devices)
+
+                blas = loader.submit(warm_blas_after_connection)
+                with timings.measure("model.vae_load_and_transfer"):
+                    pipe.load_components(
+                        names=["vae", "audio_vae"],
+                        dtype=DTYPE,
+                        pretrained_model_name_or_path=str(paths.modular_dir),
+                        local_files_only=True,
+                    )
+                    # Both native models execute on the first selected device.
+                    # Queue the VAE copies alongside the native weight loading.
+                    group.result()
+                    vae_device = torch.device("cuda", devices[0])
+                    pipe.vae.to(device=vae_device, non_blocking=True)
+                    pipe.audio_vae.to(device=vae_device, non_blocking=True)
+                transformer = denoiser.result()
+                text_encoder = condition.result()
+                blas.result()
+        else:
+            text_encoder = load_condition_encoder()
+            transformer = load_transformer()
 
     text_encoder.requires_grad_(False)
     text_encoder.eval()
@@ -517,37 +604,38 @@ def load_pipeline(
         )
         execution_device = pipe._execution_device
         print(f"[model] Diffusers execution device: {execution_device}")
-        # load_components already applied DTYPE while honoring each VAE's
-        # _keep_in_fp32_modules. A second dtype cast here would downcast the
-        # video encoder and the entire audio codec, changing decoded output.
-        pipe.vae.to(device=execution_device)
-        pipe.audio_vae.to(device=execution_device)
-        pipe.vae.requires_grad_(False)
-        pipe.audio_vae.requires_grad_(False)
-        pipe.vae.eval()
-        pipe.audio_vae.eval()
+        if legacy:
+            # Official behavior: load the provided VAEs in the requested DTYPE.
+            pipe.vae.to(device=execution_device, dtype=DTYPE)
+            pipe.audio_vae.to(device=execution_device, dtype=DTYPE)
+            pipe.vae.requires_grad_(False)
+            pipe.audio_vae.requires_grad_(False)
+        else:
+            # load_components already applied DTYPE while honoring each VAE's
+            # _keep_in_fp32_modules. Preserve those exact model dtypes.
+            pipe.vae.to(device=execution_device)
+            pipe.audio_vae.to(device=execution_device)
+            pipe.vae.requires_grad_(False)
+            pipe.audio_vae.requires_grad_(False)
+            pipe.vae.eval()
+            pipe.audio_vae.eval()
 
-        protected_modules = {
-            "vae.encoder": pipe.vae.encoder,
-            "audio_vae.decoder": pipe.audio_vae.decoder,
-            "audio_vae.pre_block": pipe.audio_vae.pre_block,
-            "audio_vae.dec_in_proj": pipe.audio_vae.dec_in_proj,
-        }
-        for name, module in protected_modules.items():
-            dtypes = {parameter.dtype for parameter in module.parameters()}
-            if not dtypes.issubset({torch.float32}):
-                raise RuntimeError(
-                    f"{name} must remain float32 for reference parity, got {dtypes}"
-                )
-        materialized_norms = materialize_audio_weight_norm(pipe.audio_vae)
-        installed_kernels = install_ninetoothed_audio_kernels(pipe.audio_vae)
-        print(f"[model] Materialized audio weight norms: {materialized_norms}")
-        print(f"[model] NineToothed audio SnakeBeta kernels: {installed_kernels}")
-        if not legacy:
-            installed_postprocess = install_video_postprocess(
-                getattr(pipe, "video_processor", None)
-            )
-            print(f"[model] Experimental video postprocess: {installed_postprocess}")
+            protected_modules = {
+                "vae.encoder": pipe.vae.encoder,
+                "audio_vae.decoder": pipe.audio_vae.decoder,
+                "audio_vae.pre_block": pipe.audio_vae.pre_block,
+                "audio_vae.dec_in_proj": pipe.audio_vae.dec_in_proj,
+            }
+            for name, module in protected_modules.items():
+                dtypes = {parameter.dtype for parameter in module.parameters()}
+                if not dtypes.issubset({torch.float32}):
+                    raise RuntimeError(
+                        f"{name} must remain float32 for reference parity, got {dtypes}"
+                    )
+            materialized_norms = materialize_audio_weight_norm(pipe.audio_vae)
+            installed_kernels = install_ninetoothed_audio_kernels(pipe.audio_vae)
+            print(f"[model] Materialized audio weight norms: {materialized_norms}")
+            print(f"[model] NineToothed audio SnakeBeta kernels: {installed_kernels}")
     return pipe, text_encoder, transformer
 
 
@@ -559,6 +647,10 @@ def add_common_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--height", type=int)
     parser.add_argument("--width", type=int)
+    parser.add_argument(
+        "--vae-decode-devices", type=int, choices=(0, 1, 2, 4, 8), default=0,
+        help="Native VAE tile workers: 0 selects up to 4 GPUs; 1 uses serial decode",
+    )
     parser.add_argument(
         "--legacy",
         action="store_true",
@@ -622,6 +714,8 @@ def validate_args(args: argparse.Namespace) -> tuple[list[int], list[int], list[
             f"Requested GPU {max(active_devices)}, but only "
             f"{torch.cuda.device_count()} are visible"
         )
+    if not args.legacy and args.vae_decode_devices > len(devices):
+        raise ValueError("--vae-decode-devices exceeds the selected GPU count")
     if not 0.1 <= args.legacy_memory_fraction <= 0.95:
         raise ValueError("--legacy-memory-fraction must be in [0.1, 0.95]")
     if (args.height is None) != (args.width is None):
@@ -708,7 +802,85 @@ def prepare_generation_inputs(
     return paths, generation_kwargs, prepared
 
 
-def validate_generation_output(result: dict[str, Any], num_frames: int) -> None:
+class OverlappedH3Decode(MiniMaxH3DecodeStep):
+    def __init__(self, original, audio_vae, audio_device, timings):
+        self.sub_blocks = original.sub_blocks
+        self.audio_vae = audio_vae
+        self.audio_device = audio_device
+        self.timings = timings
+
+    def _decode_audio(self, latent, sample_rate):
+        with torch.inference_mode(), torch.cuda.device(self.audio_device):
+            state = PipelineState()
+            state.set("audio_latents", latent)
+            audio_pipeline = SimpleNamespace(
+                _execution_device=self.audio_device, audio_vae=self.audio_vae,
+                audio_sampling_rate=sample_rate)
+            with self.timings.measure("output.audio_vae_decode"):
+                try:
+                    _, state = self.sub_blocks["audio"](audio_pipeline, state)
+                finally:
+                    torch.cuda.current_stream().synchronize()
+            return state
+
+    def __call__(self, pipeline, state):
+        audio_latents = state.get("audio_latents").to(self.audio_device)
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="h3-audio-decode") as executor:
+            pending_audio = executor.submit(self._decode_audio, audio_latents,
+                                            pipeline.audio_sampling_rate)
+            pipeline, state = self.sub_blocks["video"](pipeline, state)
+            result = pending_audio.result()
+        state.set("audio", result.get("audio"))
+        state.set("sampling_rate", result.get("sampling_rate"))
+        return pipeline, state
+
+
+def pack_video_for_media(video: torch.Tensor) -> torch.Tensor:
+    """Return host RGB8 frames with the Diffusers PIL path's FP32 rounding."""
+    frames = video.permute(0, 2, 3, 4, 1)
+    pixels = torch.empty(frames.shape, dtype=torch.uint8, device="cpu")
+    for start in range(0, frames.shape[1], 8):
+        chunk = frames[:, start : start + 8]
+        packed = chunk.float().mul(255.0).round_().to(torch.uint8).contiguous()
+        pixels[:, start : start + 8].copy_(packed)
+    return pixels
+
+
+def configure_fl2va_output(pipe, devices, video_workers, timings, cleanup: ExitStack) -> bool:
+    processor = pipe.video_processor
+    if processor.config.do_normalize is False:
+        original_postprocess = processor.postprocess_video
+
+        def postprocess_for_media(video, output_type="np", **kwargs):
+            if (output_type == "pil" and not kwargs and video.is_cuda
+                    and video.ndim == 5 and video.shape[1] == 3):
+                with timings.measure("output.pack_video_rgb"):
+                    return pack_video_for_media(video)
+            return original_postprocess(video, output_type=output_type, **kwargs)
+
+        cleanup.callback(setattr, processor, "postprocess_video", original_postprocess)
+        processor.postprocess_video = postprocess_for_media
+
+    if len(devices) != 8 or video_workers != 4:
+        return False
+    # The public blocks property copies the blocks used by generation.
+    active_blocks = pipe._blocks.sub_blocks
+    decode = active_blocks.get("decode")
+    if type(decode) is not MiniMaxH3DecodeStep:
+        return False
+
+    audio_device = torch.device("cuda", devices[video_workers])
+    with timings.measure("output.audio_vae_place"):
+        pipe.audio_vae.dec_in_proj.to(audio_device)
+        pipe.audio_vae.decoder.to(audio_device)
+    cleanup.callback(active_blocks.__setitem__, "decode", decode)
+    active_blocks["decode"] = OverlappedH3Decode(decode, pipe.audio_vae, audio_device, timings)
+    return True
+
+
+def validate_generation_output(
+    result: dict[str, Any], num_frames: int, *, expected_size: tuple[int, int] | None = None
+) -> None:
     """Fail before media encoding if decoded output violates H3's contract."""
 
     videos = result.get("videos")
@@ -745,6 +917,11 @@ def validate_generation_output(result: dict[str, Any], num_frames: int) -> None:
     if height % 32 or width % 32:
         raise RuntimeError(
             f"Generated video geometry must be divisible by 32, got {height}x{width}"
+        )
+
+    if expected_size is not None and (width, height) != expected_size:
+        raise RuntimeError(
+            f"Formal FL2VA expects {expected_size[0]}x{expected_size[1]}, got {width}x{height}"
         )
 
     audio = result.get("audio")
@@ -791,6 +968,41 @@ def print_generation_summary(
 
 def main() -> None:
     args = parse_args()
+    if not args.legacy:
+        # The native vision path does not rely on an optional vendor SDPA
+        # extension. The legacy reference keeps its unmodified defaults.
+        torch.backends.cuda.enable_flash_sdp(False)
+        torch.backends.cuda.enable_mem_efficient_sdp(False)
+        torch.backends.cuda.enable_math_sdp(True)
+        torch.backends.cuda.allow_fp16_bf16_reduction_math_sdp(True)
+    # Run preflight in the real native process rather than through a
+    # sitecustomize import hook. Legacy generation is left untouched.
+    preflight_output = os.environ.get("H3_PREFLIGHT_OUTPUT")
+    if preflight_output and not args.legacy:
+        from h3_preflight import run_preflight
+
+        run_preflight(
+            os.environ["H3_SOURCE_ROOT"],
+            args.model_path,
+            getattr(args, "first_frame", None),
+            preflight_output,
+            int(os.environ.get("H3_EXPECTED_GPUS", "8")),
+            task=args.task,
+        )
+    invocation_path = os.environ.get("H3_SUBMISSION_INVOCATION")
+    if invocation_path and not args.legacy:
+        from h3_submission_record import record_native_attention
+
+        cuda = torch.backends.cuda
+        record_native_attention(
+            invocation_path,
+            torch_sdpa={
+                "flash_enabled": cuda.flash_sdp_enabled(),
+                "memory_efficient_enabled": cuda.mem_efficient_sdp_enabled(),
+                "math_enabled": cuda.math_sdp_enabled(),
+                "allow_fp16_bf16_reduction_math": cuda.fp16_bf16_reduction_math_sdp_allowed(),
+            },
+        )
     total_started = time.perf_counter()
     devices, legacy_text_devices, legacy_transformer_devices = validate_args(args)
     active_devices = (
@@ -798,27 +1010,78 @@ def main() -> None:
     )
     timings = TimingReport(active_devices)
     paths, generation_kwargs, prepared = prepare_generation_inputs(args, timings)
-    pipe, text_encoder, transformer = load_pipeline(
-        paths,
-        args.task,
-        devices,
-        timings,
-        legacy=args.legacy,
-        legacy_text_devices=legacy_text_devices,
-        legacy_transformer_devices=legacy_transformer_devices,
-        legacy_memory_fraction=args.legacy_memory_fraction,
-    )
+    expected_size = None
+    if invocation_path and not args.legacy and args.task == "fl2va":
+        from diffusers import __version__ as diffusers_version
+        from h3_submission_record import record_formal_generation
+
+        first_image = prepared["first_image"]
+        expected_size = record_formal_generation(
+            invocation_path, args,
+            first_frame_size=first_image.size if first_image is not None else (),
+            diffusers_version=diffusers_version,
+        )
+    with timings.measure("model.load_wall"):
+        pipe, text_encoder, transformer = load_pipeline(
+            paths,
+            args.task,
+            devices,
+            timings,
+            legacy=args.legacy,
+            legacy_text_devices=legacy_text_devices,
+            legacy_transformer_devices=legacy_transformer_devices,
+            legacy_memory_fraction=args.legacy_memory_fraction,
+        )
 
     print_generation_summary(args, prepared)
-    parallel_vae = None if args.legacy else install_parallel_vae_decode(pipe.vae, devices)
-    profiler = install_component_profilers(
-        timings,
-        text_encoder=text_encoder,
-        transformer=transformer,
-        vae=pipe.vae,
-        audio_vae=pipe.audio_vae,
-    )
-    try:
+    # Reuse the baseline tile scheduler and original Diffusers decoder/stitch
+    # operations. This changes independent tile placement, not VAE arithmetic,
+    # temporal chunks, dtype, or the legacy reference path.
+    parallel_vae = None
+    workers = 0
+    if not args.legacy:
+        workers = args.vae_decode_devices
+        if not workers:
+            workers = next(count for count in (4, 2, 1) if count <= len(devices))
+        parallel_vae = install_parallel_vae_decode(
+            pipe.vae, devices, count=workers, reserve_mib=2048)
+        print(f"[model] video VAE decode workers: {workers}")
+    if not args.legacy:
+        original_decode = pipe.vae.decode
+        released = False
+
+        def decode_after_dit(*decode_args, **decode_kwargs):
+            nonlocal released
+            if not released:
+                with timings.measure("model.release_dit_cache"):
+                    free_before = torch.cuda.mem_get_info(devices[0])[0]
+                    transformer.runner.engine.reset_cache(None)
+                    torch.cuda.empty_cache()
+                    free_after = torch.cuda.mem_get_info(devices[0])[0]
+                    print(f"[model] DiT cache released on GPU {devices[0]}, "
+                          f"free_before={free_before} free_after={free_after}", flush=True)
+                released = True
+            return original_decode(*decode_args, **decode_kwargs)
+
+        pipe.vae.decode = decode_after_dit
+    with ExitStack() as cleanup:
+        if parallel_vae is not None:
+            cleanup.callback(parallel_vae.close)
+        if not args.legacy:
+            cleanup.callback(setattr, pipe.vae, "decode", original_decode)
+        overlap_audio = False
+        if not args.legacy and args.task == "fl2va":
+            overlap_audio = configure_fl2va_output(pipe, devices, workers, timings, cleanup)
+        profiler = install_component_profilers(
+            timings,
+            text_encoder=text_encoder,
+            transformer=transformer,
+            vae=pipe.vae,
+            audio_vae=pipe.audio_vae,
+            async_audio=overlap_audio,
+            video_devices=devices[:workers],
+        )
+        cleanup.callback(profiler.close)
         with (
             torch.inference_mode(),
             timings.measure("generation.pipeline_total", synchronize=True),
@@ -827,13 +1090,9 @@ def main() -> None:
                 generation_id = transformer.begin_generation()
                 print(f"[generate] generation_id={generation_id}")
             result = pipe(**generation_kwargs)
-            validate_generation_output(result, prepared["num_frames"])
-    finally:
-        try:
-            profiler.close()
-        finally:
-            if parallel_vae is not None:
-                parallel_vae.close()
+            validate_generation_output(
+                result, prepared["num_frames"], expected_size=expected_size
+            )
 
     with timings.measure("output.media_encode"):
         output_path = Path(args.output).expanduser().resolve()

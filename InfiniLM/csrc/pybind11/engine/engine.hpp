@@ -1,6 +1,7 @@
 #include "../../debug_utils/hooks.hpp"
 #include "../../engine/infer_engine.hpp"
 #include "infinicore/tensor.hpp"
+#include <future>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -67,6 +68,16 @@ inline void bind_hook_registry(py::module &m) {
 }
 
 inline void bind_infer_engine(py::module &m) {
+    using distributed::CommunicationGroup;
+    py::class_<CommunicationGroup, std::shared_ptr<CommunicationGroup>>(m, "LocalTpGroup")
+        .def(py::init([](const std::vector<int> &devices, infinicore::Device::Type device_type) {
+            const bool overlap_local_init = device_type == infinicore::Device::Type::HYGON && devices.size() > 1;
+            return std::make_shared<CommunicationGroup>(
+                distributed::DistConfig(devices), device_type, overlap_local_init);
+        }), py::arg("devices"), py::arg("device_type"), py::call_guard<py::gil_scoped_release>())
+        .def("wait_until_ready", &CommunicationGroup::wait_for_local_init,
+             py::call_guard<py::gil_scoped_release>());
+
     py::class_<InferEngine, std::shared_ptr<InferEngine>> infer_engine(m, "InferEngine");
 
     infer_engine
@@ -80,7 +91,14 @@ inline void bind_infer_engine(py::module &m) {
                           std::optional<infinicore::DataType> kv_cache_dtype,
                           bool use_mla,
                           const std::string &weight_load_mode,
-                          bool pre_transpose) {
+                          bool pre_transpose,
+                          bool concurrent_init,
+                          std::shared_ptr<CommunicationGroup> local_tp_group) {
+                 // MiniMax-H3 can construct two independent engines concurrently.
+                 std::optional<py::gil_scoped_release> release;
+                 if (concurrent_init) {
+                     release.emplace();
+                 }
                  return std::make_shared<InferEngine>(
                      config_str,
                      dist,
@@ -91,7 +109,8 @@ inline void bind_infer_engine(py::module &m) {
                      kv_cache_dtype,
                      use_mla,
                      weight_load_mode,
-                     pre_transpose);
+                     pre_transpose,
+                     std::move(local_tp_group));
              }),
              py::arg("config_str"),
              py::arg("distributed_config"),
@@ -102,12 +121,41 @@ inline void bind_infer_engine(py::module &m) {
              py::arg("kv_cache_dtype") = py::none(),
              py::arg("use_mla") = false,
              py::arg("weight_load_mode") = "async",
-             py::arg("pre_transpose") = false)
+             py::arg("pre_transpose") = false,
+             py::arg("concurrent_init") = false,
+             py::arg("local_tp_group") = nullptr)
+        .def_static("prepare_hygon_blas",
+            [](const std::vector<infinicore::Device> &devices) {
+                std::vector<std::future<void>> warmups;
+                warmups.reserve(devices.size());
+                for (const auto &device : devices) {
+                    if (device.getType() != infinicore::Device::Type::HYGON) {
+                        continue;
+                    }
+                    warmups.emplace_back(std::async(std::launch::async, [device] {
+                        const auto handle = infinicore::context::getInfiniopHandle(device);
+                        if (infiniopHygonWarmupBlas(handle) != INFINI_STATUS_SUCCESS) {
+                            throw std::runtime_error("Could not warm the Hygon BLAS handle for " + device.toString());
+                        }
+                    }));
+                }
+                for (auto &warmup : warmups) {
+                    warmup.get();
+                }
+            }, py::arg("devices"), py::call_guard<py::gil_scoped_release>())
         .def("load_param", &InferEngine::load_param,
              py::arg("name"), py::arg("param"),
              "Load a parameter tensor into all workers (each worker picks its shard)")
-        .def("load_params", &InferEngine::load_params,
-             py::arg("params"), py::arg("strict") = true,
+        .def("load_params", [](InferEngine &self,
+                               const std::unordered_map<std::string, infinicore::Tensor> &params,
+                               bool strict, bool concurrent) {
+            if (concurrent) {
+                py::gil_scoped_release release;
+                self.load_params(params, strict);
+            } else {
+                self.load_params(params, strict);
+            }
+        }, py::arg("params"), py::arg("strict") = true, py::arg("concurrent") = false,
              "Load a batch of parameter tensors into all workers, syncing once per worker")
         .def("state_dict_keyname", &InferEngine::state_dict_keys)
         .def("state_dict", [](InferEngine &self) {
@@ -121,7 +169,15 @@ inline void bind_infer_engine(py::module &m) {
             }
             return state_dict_tp_all;
         })
-        .def("process_weights_after_loading", &InferEngine::process_weights_after_loading, "Process the weights after loading on all workers (e.g., for quantization)")
+        .def("process_weights_after_loading", [](InferEngine &self, bool concurrent) {
+            if (concurrent) {
+                py::gil_scoped_release release;
+                self.process_weights_after_loading(true);
+            } else {
+                self.process_weights_after_loading();
+            }
+        }, py::arg("concurrent") = false,
+             "Process the weights after loading on all workers (e.g., for quantization)")
         .def(
             "forward", [](InferEngine &self, const InferEngine::Input &input) -> InferEngine::Output {
                 // IMPORTANT: Release the GIL before calling forward() to allow other Python threads

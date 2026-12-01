@@ -173,6 +173,9 @@ class InferEngine(_infinilm.InferEngine):
         use_legacy_moe=False,
         pre_transpose=False,
         hf_config_overrides=None,
+        *,
+        concurrent_init=False,
+        local_tp_group=None,
     ):
         self.hf_config = read_hf_config(model_path)
         if hf_config_overrides:
@@ -227,6 +230,8 @@ class InferEngine(_infinilm.InferEngine):
             use_mla,
             weight_load_mode,
             pre_transpose,
+            concurrent_init,
+            local_tp_group,
         )
         self.use_cache = False
 
@@ -835,16 +840,17 @@ class InferEngine(_infinilm.InferEngine):
     def state_dict_keyname(self):
         return list(super().state_dict_keyname())
 
-    def load_state_dict(self, state_dict, strict=None):
+    def load_state_dict(self, state_dict, strict=None, *, concurrent=False):
         # MoE/quantized paths may register internal packed tensors that are not
         # present in the HF checkpoint, so callers can request non-strict loads.
         super().load_params(
             {name: param._underlying for name, param in state_dict.items()},
             strict=True if strict is None else strict,
+            concurrent=concurrent,
         )
 
-    def process_weights_after_loading(self):
-        super().process_weights_after_loading()
+    def process_weights_after_loading(self, *, concurrent=False):
+        super().process_weights_after_loading(concurrent=concurrent)
 
     def get_kv_cache(self) -> list[list[infinicore.Tensor]]:
         """

@@ -34,7 +34,7 @@ from ninetoothed.compiler.layout_runtime import (
 from ninetoothed.dtype import normalize_dtype
 from ninetoothed.targets import runtime_device_types
 
-_TRITON_AOT_LAUNCHER_SCHEMA = 2
+_TRITON_AOT_LAUNCHER_SCHEMA = 4
 _TRITON_MODULE_PATTERN = re.compile(
     r"^CUmodule ([A-Za-z_][A-Za-z0-9_]*)_mod = NULL;$", re.MULTILINE
 )
@@ -954,12 +954,7 @@ def _compile_aot_library(compilation, source: Path, library: Path) -> None:
         temporary = Path(temporary_dir)
         compiled = temporary / "compiled"
         linked = temporary / "linked"
-        compiler_script = os.environ.get("NINETOOTHED_TRITON_COMPILE")
-        compiler_command = (
-            [sys.executable, compiler_script]
-            if compiler_script
-            else [sys.executable, "-m", "triton.tools.compile"]
-        )
+        compiler_command = [sys.executable, "-m", "triton.tools.compile"]
         subprocess.run(
             [
                 *compiler_command,
@@ -995,12 +990,7 @@ def _compile_aot_library(compilation, source: Path, library: Path) -> None:
             encoding="utf-8",
         )
 
-        linker_script = os.environ.get("NINETOOTHED_TRITON_LINK")
-        linker_command = (
-            [sys.executable, linker_script]
-            if linker_script
-            else [sys.executable, "-m", "triton.tools.link"]
-        )
+        linker_command = [sys.executable, "-m", "triton.tools.link"]
         subprocess.run(
             [
                 *linker_command,
@@ -1026,6 +1016,7 @@ def _compile_aot_library(compilation, source: Path, library: Path) -> None:
                 str(linked.with_suffix(".c")),
                 str(context_guard),
                 "-lcuda",
+                "--cudart=shared",
                 "-Xlinker",
                 "-z",
                 "-Xlinker",
@@ -1188,54 +1179,39 @@ struct State {{
 }};
 
 std::mutex launch_mutex;
-std::unordered_map<CUcontext, State> context_states;
-thread_local bool context_initialized = false;
-}}
+std::unordered_map<unsigned long long, State> context_states;
+}}  // namespace
 
 extern "C" CUresult ninetoothed_triton_enter(void) {{
-    if (context_initialized) {{
-        return CUDA_SUCCESS;
-    }}
-    launch_mutex.lock();
+    CUresult result = cuInit(0);
+    if (result != CUDA_SUCCESS) return result;
 
     CUcontext context = nullptr;
-    int runtime_device = 0;
-    cudaError_t runtime_result = cudaGetDevice(&runtime_device);
-    if (runtime_result != cudaSuccess) {{
-        launch_mutex.unlock();
-        return CUDA_ERROR_INVALID_CONTEXT;
-    }}
-    CUdevice cu_device = 0;
-    CUresult result = cuInit(0);
-    if (result == CUDA_SUCCESS) {{
-        result = cuDeviceGet(&cu_device, runtime_device);
-    }}
-    if (result == CUDA_SUCCESS) {{
-        result = cuDevicePrimaryCtxRetain(&context, cu_device);
-    }}
-    if (result == CUDA_SUCCESS) {{
-        result = cuCtxSetCurrent(context);
-    }}
-
-    if (result != CUDA_SUCCESS) {{
-        launch_mutex.unlock();
-        return result;
-    }}
-
+    result = cuCtxGetCurrent(&context);
+    if (result != CUDA_SUCCESS) return result;
     if (context == nullptr) {{
-        launch_mutex.unlock();
-        return CUDA_ERROR_INVALID_CONTEXT;
+        // Let the runtime own its primary context when no driver context is bound.
+        if (cudaFree(nullptr) != cudaSuccess) return CUDA_ERROR_INVALID_CONTEXT;
+        result = cuCtxGetCurrent(&context);
+        if (result != CUDA_SUCCESS) return result;
+        if (context == nullptr) return CUDA_ERROR_INVALID_CONTEXT;
     }}
 
+    // A destroyed context's opaque address can be reused by the driver.
+    unsigned long long context_id = 0;
+    result = cuCtxGetId(context, &context_id);
+    if (result != CUDA_SUCCESS) return result;
+
+    launch_mutex.lock();
     try {{
-        auto found = context_states.find(context);
+        auto found = context_states.find(context_id);
 
         if (found == context_states.end()) {{
 {resets_and_loads}
 
             State state{{}};
 {stores}
-            context_states.emplace(context, state);
+            context_states.emplace(context_id, state);
         }} else {{
 {restores}
         }}
@@ -1244,12 +1220,12 @@ extern "C" CUresult ninetoothed_triton_enter(void) {{
         return CUDA_ERROR_OUT_OF_MEMORY;
     }}
 
-    context_initialized = true;
-    launch_mutex.unlock();
+    // The Triton function globals must stay bound to this context through launch.
     return CUDA_SUCCESS;
 }}
 
 extern "C" void ninetoothed_triton_leave(void) {{
+    launch_mutex.unlock();
 }}
 """
 

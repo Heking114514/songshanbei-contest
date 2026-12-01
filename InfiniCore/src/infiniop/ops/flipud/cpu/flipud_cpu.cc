@@ -2,7 +2,9 @@
 #include "../../../devices/cpu/common_cpu.h"
 #include <algorithm>
 #include <cstdint>
+#ifdef ENABLE_OMP
 #include <omp.h>
+#endif
 #include <vector>
 
 // 引用框架定义的 float16/bfloat16 类型支持

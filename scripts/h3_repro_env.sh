@@ -8,12 +8,21 @@ export VIRTUAL_ENV="$H3_REPRO_WORK/venv"
 export PATH="$VIRTUAL_ENV/bin:$H3_REPRO_WORK/xmake/bin:/usr/local/bin:/usr/bin:/bin"
 export DTK_ROOT="${DTK_ROOT:-/opt/dtk}" HYGON_ARCH="${HYGON_ARCH:-gfx936}"
 export HYGON_CUDA_HOME="$DTK_ROOT/cuda/cuda"
-export PATH="$HYGON_CUDA_HOME/bin:$DTK_ROOT/bin:$PATH"
+export PATH="$HYGON_CUDA_HOME/bin:$DTK_ROOT/bin:$PATH:$DTK_ROOT/llvm/bin"
 export INFINI_ROOT="$H3_REPRO_WORK/install"
 export H3_PYTHON="$VIRTUAL_ENV/bin/python3"
 export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 unset PYTHONHOME
-export PYTHONPATH="$H3_REPRO_WORK/python:$H3_SOURCE_ROOT/InfiniCore/python:$H3_SOURCE_ROOT/InfiniLM/python:$H3_SOURCE_ROOT/ninetoothed/src:$H3_SOURCE_ROOT/scripts"
+export H3_PYTHON_SDK_INCLUDE
+H3_PYTHON_SDK_INCLUDE="$("$H3_PYTHON" "$H3_SOURCE_ROOT/scripts/h3_python_sdk.py" \
+    "$H3_REPRO_WORK/python-sdk-cp311")" || return
+if [[ -n "${CC:-}" && "$CC" != */h3_python_sdk_cc.sh ]]; then
+    export H3_JIT_HOST_CC="$CC"
+fi
+export H3_JIT_CC="$H3_SOURCE_ROOT/scripts/h3_python_sdk_cc.sh"
+H3_RUNTIME_DIR="$H3_REPRO_WORK"
+if [ -n "${H3_PREDEPLOY_ROOT:-}" ]; then H3_RUNTIME_DIR="$H3_PREDEPLOY_ROOT/runtime"; fi
+export PYTHONPATH="$H3_RUNTIME_DIR/python:$H3_SOURCE_ROOT/InfiniCore/python:$H3_SOURCE_ROOT/InfiniLM/python:$H3_SOURCE_ROOT/ninetoothed/src:$H3_SOURCE_ROOT/scripts"
 H3_TORCH_LIB="$(python -c 'import json,os; from pathlib import Path; p=Path(os.environ["H3_REPRO_WORK"])/"prepared.json"; print(Path(json.loads(p.read_text())["platform"]["torch_path"]).parent/"lib")')"
 export LD_LIBRARY_PATH="$INFINI_ROOT/lib:$H3_TORCH_LIB:$DTK_ROOT/lib:$DTK_ROOT/lib64:$HYGON_CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
 unset H3_TORCH_LIB
@@ -28,7 +37,7 @@ export TMPDIR="$H3_REPRO_WORK/tmp" TRITON_HOME="$H3_REPRO_WORK/triton"
 export TRITON_CACHE_DIR="$H3_REPRO_WORK/jit" NINETOOTHED_CACHE_DIR="$H3_REPRO_WORK/ninetoothed"
 export XDG_CACHE_HOME="$H3_REPRO_WORK/cache" HF_HOME="$H3_REPRO_WORK/cache/huggingface"
 export TORCH_EXTENSIONS_DIR="$H3_REPRO_WORK/torch" FLAGTREE_CACHE_DIR="$H3_REPRO_WORK/cache/flagtree"
-export H3_JIT_TOOLCHAIN="$H3_REPRO_WORK/toolchain"
+export H3_JIT_TOOLCHAIN="$H3_RUNTIME_DIR/toolchain"
 export TRITON_HIP_CLANG_PATH="$H3_REPRO_WORK/clang-hcu"
 export TRITON_HIP_LLD_PATH="$H3_JIT_TOOLCHAIN/bin/ld.lld"
 export TRITON_CACHE_MANAGER=h3_triton_cache:SiblingCacheManager

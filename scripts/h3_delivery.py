@@ -1,12 +1,12 @@
-"""Package offline inputs, stage on node storage, and save bounded outputs."""
+"""Export a complete offline release and save bounded outputs to AFS."""
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
-import sys
 import tarfile
 import tempfile
 import time
@@ -41,136 +41,103 @@ def safe_relative(name):
     return p
 
 
-def package(repo, wheelhouse, output):
-    repo, wheelhouse, output = map(lambda p: Path(p).resolve(), (repo, wheelhouse, output))
+def copy_evidence(source, target, revision):
+    manifest_path = source / "saved-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    invocation = json.loads((source / "invocation.json").read_text(encoding="utf-8"))
+    evaluation = json.loads((source / "evaluation.json").read_text(encoding="utf-8"))
+    official = evaluation["official_result"]
+    if (manifest["state"] != "saved" or manifest["pipeline_rc"] != 0
+            or invocation["mode"] != "check"
+            or invocation["source_identity"]["git_head"] != revision
+            or evaluation["state"] != "complete"
+            or not (official["size_pass"] and official["length_pass"])):
+        raise RuntimeError("Submission evidence must come from a successful check of " + revision)
+    rows = {row["path"]: row for row in manifest["files"]}
+    required = ("result.mp4", "generation.log", "workflow.log", "invocation.json",
+                "evaluation.json", "native-check.json", "submission-status.json",
+                "compare/compare.log")
+    if len(rows) != len(manifest["files"]) or any(name not in rows for name in required):
+        raise RuntimeError("Saved output manifest is incomplete")
+    copied = []
+    for name in required:
+        relative = safe_relative(name)
+        path = source / relative
+        verify(path, rows[name])
+        destination = target / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, destination)
+        with destination.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        copied.append({**rows[name], "sha256": digest})
+    write_json(target / "manifest.json", dict(revision=revision, saved_at=manifest["saved_at"],
+                                              official_result=official, files=copied))
+
+
+def package(repo, wheelhouse, output, evidence=None):
+    from h3_bootstrap import verify_assets, wheel_input
+    from h3_source_stage import source_rows
+
+    repo, output = (Path(p).resolve() for p in (repo, output))
+    wheelhouse = (Path(wheelhouse).resolve() if wheelhouse is not None
+                  else repo / "third_party/offline-wheels")
     if output.exists():
         raise RuntimeError("Delivery output must be new")
-    # Git supplies the source boundary, including current nonignored new files.
-    raw = subprocess.check_output(["git", "-C", str(repo), "ls-files", "--cached", "--others",
-                                   "--exclude-standard", "-z"])
-    names = sorted(set(x.decode("utf-8") for x in raw.split(b"\0") if x))
-    rows = []
-    for name in names:
-        if name.startswith("reference/"):
-            continue
-        safe_relative(name)
-        p = repo / name
-        if not p.is_file() or p.is_symlink():
-            raise RuntimeError("Unsupported/missing source item: " + name)
-        rows.append(file_row(p, name))
-    wheels = json.loads((repo / "requirements/h3_linux_cp311.lock.json").read_text())["wheels"]
-    for row in wheels:
-        safe_relative(row["filename"])
-        verify(wheelhouse / row["filename"], row)
-    for row in json.loads((repo / "third_party/h3/manifest.json").read_text())["files"]:
-        verify(repo / row["path"], row)
     identity = source_identity(repo)
-    source_manifest = dict(schema=1, git_head=identity["git_head"], git_status=identity["git_status"],
-                           created_at=datetime.now(timezone.utc).isoformat(), files=rows)
-    output.mkdir(parents=True)
-    (output / "scripts").mkdir()
-    (output / "reference").mkdir()
-    for name in ("run_submission.sh", "REPRODUCE.md",
-                 "reference/reference_fl2va.mp4", "reference/case.json", "reference/README.md",
-                 "scripts/h3_delivery.py", "scripts/h3_source_identity.py"):
-        shutil.copyfile(repo / name, output / name)
-    launchers = [file_row(output / name, name) for name in
-                 ("run_submission.sh", "reference/reference_fl2va.mp4", "reference/case.json",
-                  "scripts/h3_delivery.py", "scripts/h3_source_identity.py")]
-    # AFS receives the split archive alone; no unpacked copy or old build cache.
-    with tempfile.TemporaryDirectory(prefix="h3-package-") as scratch:
-        scratch = Path(scratch)
-        identity_file = scratch / ".h3-source.json"
-        write_json(identity_file, source_manifest)
-        archive = scratch / "payload.tar.gz"
-        with tarfile.open(archive, "w:gz", compresslevel=1) as bundle:
-            for row in rows:
-                p = repo / row["path"]
-                verify(p, row)
-                info = bundle.gettarinfo(str(p), "source/" + row["path"])
-                info.mode = 0o755 if row["path"].endswith(".sh") else 0o644
-                with p.open("rb") as stream:
-                    bundle.addfile(info, stream)
-            bundle.add(identity_file, arcname="source/.h3-source.json")
+    if identity["kind"] != "git_checkout" or identity["git_status"] != "":
+        raise RuntimeError("Package requires a clean Git checkout at the intended release commit")
+    revision = identity["git_head"]
+    # The vendored dependencies contain paths longer than Windows MAX_PATH.
+    display_output = output
+    if os.name == "nt" and not str(output).startswith("\\\\?\\"):
+        path = str(output)
+        output = Path("\\\\?\\UNC\\" + path[2:] if path.startswith("\\\\") else "\\\\?\\" + path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".h3-package-", dir=output.parent) as scratch:
+        root = Path(scratch)
+        release = root / "release"
+        release.mkdir()
+        archive = root / "release.tar"
+        with archive.open("wb") as stream:
+            subprocess.run(["git", "-C", str(repo), "archive", "--format=tar", revision],
+                           stdout=stream, check=True)
+        with tarfile.open(archive) as bundle:
+            for member in bundle:
+                relative = safe_relative(member.name)
+                if relative.parts[0] in ("dev", ".git", "result", "results", "tests"):
+                    continue
+                if member.isdir():
+                    continue
+                if not member.isfile():
+                    raise RuntimeError("Unsupported delivery member: " + member.name)
+                path = release / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with bundle.extractfile(member) as source, path.open("xb") as target:
+                    shutil.copyfileobj(source, target)
+                path.chmod(member.mode)
+        archive.unlink()
+
+        if (release / ".h3-release").read_text(encoding="ascii").strip() != revision:
+            raise RuntimeError("Release marker differs from the exported commit")
+        wheels = json.loads((release / "requirements/h3_linux_cp311.lock.json")
+                            .read_text(encoding="utf-8"))["wheels"]
+        if wheelhouse != repo / "third_party/offline-wheels":
+            directory = release / "third_party/offline-wheels"
+            directory.mkdir(parents=True, exist_ok=True)
             for row in wheels:
-                p = wheelhouse / row["filename"]
-                verify(p, row)
-                bundle.add(p, arcname="wheelhouse/" + row["filename"], recursive=False)
-        for row in rows:
-            verify(repo / row["path"], row)
-        parts = []
-        with archive.open("rb") as stream:
-            index = 0
-            while block := stream.read(96 * MiB):
-                name = "payload.part%03d" % index
-                (output / name).write_bytes(block)
-                parts.append(file_row(output / name, name))
-                index += 1
-        manifest = dict(schema=2, integrity="presence_and_size", archive_size=archive.stat().st_size,
-            parts=parts, launchers=launchers, git_head=identity["git_head"],
-            dirty_worktree=bool(identity["git_status"]), source_manifest_size=identity_file.stat().st_size,
-            source_files=len(rows), source_bytes=sum(x["size"] for x in rows),
-            wheel_count=len(wheels), wheel_bytes=sum(x["size"] for x in wheels))
-        write_json(output / "delivery-manifest.json", manifest)
-    lines = ["# AFS 上传清单", "", "上传本目录全部文件，保留分片名称；不要在 AFS 解压。", "",
-             "| 文件 | 字节 |", "|---|---:|"]
-    for row in manifest["launchers"] + manifest["parts"]:
-        lines.append("| %s | %s |" % (row["path"], row["size"]))
-    lines += ["", "另传 delivery-manifest.json、REPRODUCE.md、UPLOAD.md。容量统计 JSON 为可选项。",
-              "平台自带 Python3.11、Torch2.9.0/HIP6.3、DTK/gfx936；共享模型权重不随包上传。",
-              "导出的是当前工作树；git_head 是基准提交，dirty_worktree 如实记录未提交修改。"]
-    (output / "UPLOAD.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(json.dumps(manifest, ensure_ascii=False, indent=2))
+                relative = safe_relative(row["filename"])
+                verify(wheelhouse / relative, row)
+                shutil.copyfile(wheelhouse / relative, directory / relative)
 
-
-def stage(package_dir, node=None):
-    if not node:
-        raise RuntimeError("Set H3_NODE_ROOT to node storage outside AFS and workspace; /tmp is not a supported default")
-    package_dir = Path(package_dir).resolve()
-    manifest = json.loads((package_dir / "delivery-manifest.json").read_text())
-    for row in manifest["launchers"]:
-        verify(package_dir / str(safe_relative(row["path"])), row)
-    afs = Path(os.environ["IFAB_AFS_HOME"]).resolve()
-    if not package_dir.is_relative_to(afs):
-        raise RuntimeError("Run the uploaded delivery from IFAB_AFS_HOME")
-    node = Path(node).resolve()
-    if node.is_relative_to(afs) or node == Path(node.anchor) or afs.is_relative_to(node):
-        raise RuntimeError("Node staging must be outside AFS")
-    target = node / "source"
-    if (node / "delivery-manifest.json").exists():
-        if json.loads((node / "delivery-manifest.json").read_text()) != manifest:
-            raise RuntimeError("Node directory belongs to a different delivery")
-        verify(target / ".h3-source.json", dict(size=manifest["source_manifest_size"]))
-        source_identity(target)
-        print("H3_DELIVERY_REUSED " + str(node), file=sys.stderr, flush=True)
-        print(node)
-        return
-    if node.exists():
-        raise RuntimeError("Node staging path exists without a verified delivery")
-    node.mkdir(parents=True)
-    archive = node / "payload.tar.gz.partial"
-    with archive.open("wb") as out:
-        for row in manifest["parts"]:
-            p = package_dir / str(safe_relative(row["path"]))
-            verify(p, row)
-            print("H3_DELIVERY_PART_COMPLETE " + p.name, file=sys.stderr, flush=True)
-            with p.open("rb") as stream:
-                for block in iter(lambda: stream.read(MiB), b""):
-                    out.write(block)
-    if archive.stat().st_size != manifest["archive_size"]:
-        raise RuntimeError("Joined delivery size mismatch")
-    with tarfile.open(archive) as bundle:
-        for member in bundle.getmembers():
-            rel = safe_relative(member.name)
-            if rel.parts[0] not in ("source", "wheelhouse") or not member.isfile():
-                raise RuntimeError("Unexpected delivery member: " + member.name)
-        bundle.extractall(node, filter="data")
-    verify(target / ".h3-source.json", dict(size=manifest["source_manifest_size"]))
-    source_identity(target)
-    write_json(node / "delivery-manifest.json", manifest)
-    archive.unlink()
-    print("H3_DELIVERY_STAGED " + str(node), file=sys.stderr, flush=True)
-    print(node)
+        rows = source_rows(release)
+        verify_assets(release)
+        wheel_input(release / "third_party/offline-wheels", wheels)
+        if not (release / "UPLOAD.md").is_file():
+            raise RuntimeError("Release is missing UPLOAD.md")
+        if evidence is not None:
+            copy_evidence(evidence.resolve(), release / "example-output", revision)
+        release.rename(output)
+    print(f"H3_PACKAGE_READY {revision} {len(rows)} source files {len(wheels)} wheels {display_output}", flush=True)
 
 
 def storage_snapshot(path):
@@ -191,12 +158,15 @@ def storage_snapshot(path):
 
 def destination():
     afs = Path(os.environ["IFAB_AFS_HOME"]).resolve()
-    path = Path(os.environ["H3_AFS_OUTPUT_DIR"]).resolve()
-    if path == afs or not path.is_relative_to(afs) or path.exists():
+    requested = Path(os.environ["H3_AFS_OUTPUT_DIR"])
+    path = requested.resolve()
+    if path == afs or not path.is_relative_to(afs) or path.exists() or requested.is_symlink():
         raise RuntimeError("H3_AFS_OUTPUT_DIR must be a NEW directory inside personal AFS")
     package_dir = Path(os.environ["H3_DELIVERY_DIR"]).resolve()
-    if path.is_relative_to(package_dir):
-        raise RuntimeError("Keep results outside the uploaded delivery")
+    results = package_dir / "result"
+    if path.is_relative_to(package_dir) or requested.absolute().is_relative_to(results):
+        if path == results or not path.is_relative_to(results):
+            raise RuntimeError("Write only to a new run directory under the package result directory")
     return path
 
 
@@ -253,11 +223,9 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("package")
     p.add_argument("--repo", type=Path, required=True)
-    p.add_argument("--wheelhouse", type=Path, required=True)
+    p.add_argument("--wheelhouse", type=Path, help="override the committed offline wheel directory")
     p.add_argument("--output", type=Path, required=True)
-    p = sub.add_parser("stage")
-    p.add_argument("--package", type=Path, required=True)
-    p.add_argument("--node", type=Path, required=True)
+    p.add_argument("--evidence", type=Path, help="saved check output for this exact release commit")
     for name in ("reserve", "persist"):
         p = sub.add_parser(name)
         p.add_argument("--run", type=Path, required=True)
@@ -265,9 +233,7 @@ def main():
             p.add_argument("--rc", type=int, required=True)
     a = parser.parse_args()
     if a.command == "package":
-        package(a.repo, a.wheelhouse, a.output)
-    elif a.command == "stage":
-        stage(a.package, a.node)
+        package(a.repo, a.wheelhouse, a.output, a.evidence)
     elif a.command == "reserve":
         reserve(a.run)
     elif a.command == "persist":

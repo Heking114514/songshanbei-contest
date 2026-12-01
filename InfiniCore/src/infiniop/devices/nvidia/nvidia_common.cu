@@ -1,6 +1,7 @@
 #include "nvidia_handle.cuh"
 
 #ifdef ENABLE_HYGON_API
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #endif
@@ -11,13 +12,13 @@ namespace nvidia {
 
 Handle::Handle(infiniDevice_t device, int device_id)
     : InfiniopHandle{device, device_id},
-      _internal(std::make_shared<Handle::Internal>(device_id)) {}
+      _internal(std::make_shared<Handle::Internal>(device, device_id)) {}
 
 auto Handle::internal() const -> const std::shared_ptr<Internal> & {
     return _internal;
 }
 
-Handle::Internal::Internal(int device_id) {
+Handle::Internal::Internal(infiniDevice_t device, int device_id) {
     cudaDeviceProp prop;
     cudaGetDeviceProperties(&prop, device_id);
     _warp_size = prop.warpSize;
@@ -28,38 +29,33 @@ Handle::Internal::Internal(int device_id) {
     _grid_size[0] = prop.maxGridSize[0];
     _grid_size[1] = prop.maxGridSize[1];
     _grid_size[2] = prop.maxGridSize[2];
-    this->useCublas(nullptr, [](cublasHandle_t handle) { return INFINI_STATUS_SUCCESS; });
+    bool defer_blas = false;
+#ifdef ENABLE_HYGON_API
+    const char *defer = std::getenv("H3_STARTUP_DEFER_BLAS");
+    defer_blas = device == INFINI_DEVICE_HYGON && defer != nullptr && std::strcmp(defer, "1") == 0;
+#endif
+    if (!defer_blas) {
+        this->useCublas(nullptr, [](cublasHandle_t) { return INFINI_STATUS_SUCCESS; });
+    }
 #ifdef ENABLE_CUDNN_API
-    this->useCudnn(nullptr, [](cudnnHandle_t handle) { return INFINI_STATUS_SUCCESS; });
+    bool defer_dnn = false;
+#ifdef ENABLE_HYGON_API
+    const char *defer_dnn_value = std::getenv("H3_STARTUP_DEFER_DNN");
+    defer_dnn = device == INFINI_DEVICE_HYGON && defer_dnn_value != nullptr
+        && std::strcmp(defer_dnn_value, "1") == 0;
+#endif
+    if (!defer_dnn) {
+        this->useCudnn(nullptr, [](cudnnHandle_t) { return INFINI_STATUS_SUCCESS; });
+    }
 #endif
 }
 
 infiniStatus_t Handle::Internal::useCublas(cudaStream_t stream, const Fn<cublasHandle_t> &f) const {
-#ifdef ENABLE_HYGON_API
-    // Read once per process, including handles created during initialization.
-    // This controls only InfiniCore's BLAS pool, not PyTorch's handles.
-    static const int deterministic = [] {
-        const char *value = std::getenv("H3_EXPERIMENT_DETERMINISTIC_BLAS");
-        if (value == nullptr || std::strcmp(value, "0") == 0) {
-            return 0;
-        }
-        return std::strcmp(value, "1") == 0 ? 1 : -1;
-    }();
-    CHECK_OR_RETURN(deterministic >= 0, INFINI_STATUS_BAD_PARAM);
-#endif
+
     auto handle = blas_handles.pop();
     if (!handle) {
         CHECK_CUBLAS(cublasCreate(&(*handle)));
     }
-#ifdef ENABLE_HYGON_API
-    if (deterministic == 1) {
-        const auto status = cublasSetAtomicsMode(*handle, CUBLAS_ATOMICS_NOT_ALLOWED);
-        if (status != CUBLAS_STATUS_SUCCESS) {
-            blas_handles.push(std::move(*handle));
-            CHECK_CUBLAS(status);
-        }
-    }
-#endif
     CHECK_CUBLAS(cublasSetStream(*handle, stream));
     CHECK_STATUS(f(*handle));
     blas_handles.push(std::move(*handle));
@@ -70,6 +66,9 @@ infiniStatus_t Handle::Internal::useCublas(cudaStream_t stream, const Fn<cublasH
 infiniStatus_t Handle::Internal::useCudnn(cudaStream_t stream, const Fn<cudnnHandle_t> &f) const {
     auto handle = dnn_handles.pop();
     if (!handle) {
+#ifdef ENABLE_HYGON_API
+        std::fprintf(stderr, "H3_STARTUP_DNN_CREATE\n");
+#endif
         CHECK_CUDNN(cudnnCreate(&(*handle)));
     }
     CHECK_CUDNN(cudnnSetStream(*handle, stream));
@@ -167,6 +166,10 @@ Handle::Handle(int device_id)
 infiniStatus_t Handle::create(InfiniopHandle **handle_ptr, int device_id) {
     *handle_ptr = new Handle(device_id);
     return INFINI_STATUS_SUCCESS;
+}
+
+infiniStatus_t Handle::warmupBlas() const {
+    return internal()->useCublas(nullptr, [](cublasHandle_t) { return INFINI_STATUS_SUCCESS; });
 }
 
 } // namespace hygon

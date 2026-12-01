@@ -3,6 +3,12 @@
 #include "../cuda/kernel_cuda.cuh"
 #include "swiglu_nvidia_cuda.cuh"
 
+#ifdef ENABLE_H3_NINETOOTHED
+#include "../../../../../build/h3_ninetoothed/h3_packed_swiglu.h"
+#include <cstdint>
+#include <limits>
+#endif
+
 template <typename T, unsigned int BLOCK_SIZE>
 INFINIOP_CUDA_KERNEL SwiGLUCuda(
     T *c,
@@ -90,6 +96,36 @@ infiniStatus_t Descriptor::calculate(
         return INFINI_STATUS_INSUFFICIENT_WORKSPACE;
     }
 
+#ifdef ENABLE_H3_NINETOOTHED
+    constexpr size_t channels = 14336;
+    constexpr size_t element_bytes = 2;
+    const auto &info = _info;
+    if (info.dtype == INFINI_DTYPE_BF16 && info.batch == 1
+        && info.hidden_dim == channels && info.length > 0
+        && info.length <= static_cast<size_t>(std::numeric_limits<int32_t>::max()) / 2
+        && info.c_strides_1 == channels && info.c_strides_2 == 1
+        && info.a_strides_1 == 2 * channels && info.a_strides_2 == 1
+        && info.b_strides_1 == 2 * channels && info.b_strides_2 == 1
+        && a && b && c) {
+        const auto up = reinterpret_cast<std::uintptr_t>(a);
+        const auto gate = reinterpret_cast<std::uintptr_t>(b);
+        const auto output = reinterpret_cast<std::uintptr_t>(c);
+        const auto packed_bytes = 2 * info.length * element_bytes;
+        const auto output_bytes = info.length * element_bytes;
+        if (gate > up && gate - up == channels * element_bytes
+            && ((output >= up && output - up >= packed_bytes)
+                || (output < up && up - output >= output_bytes))) {
+            uint64_t packed_shape[] = {2 * info.length};
+            uint64_t output_shape[] = {info.length};
+            int64_t strides[] = {1};
+            NineToothedTensor packed{const_cast<void *>(a), packed_shape, strides};
+            NineToothedTensor flat_output{c, output_shape, strides};
+            if (launch_h3_packed_swiglu(stream_, packed, flat_output, NineToothedTensor{}) == 0) {
+                return INFINI_STATUS_SUCCESS;
+            }
+        }
+    }
+#endif
     cudaStream_t stream = (cudaStream_t)stream_;
 
 #define CALCULATE_SWIGLU_CUDA(BLOCK_SIZE, TDATA) \

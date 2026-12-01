@@ -12,20 +12,21 @@ import subprocess
 import sys
 import time
 
-from h3_bootstrap import verify_assets, wheel_input, stage_wheels
+from h3_bootstrap import predeployed_runtime, verify_assets, wheel_input, stage_wheels
 from h3_delivery import file_row, safe_relative, verify, write_json
 from h3_source_identity import source_identity
 
 DIRECTORIES = ("InfiniCore", "InfiniLM", "ninetoothed", "scripts", "requirements",
-               "third_party", "inputs", "reference", "tests")
-ROOT_FILES = ("run_submission.sh", "README.md", "REPRODUCE.md", "ENVIRONMENT.md",
-              "PACKAGING.md", "VERSIONS.md", "BASELINE.md", "复现与提交说明.md",
-              ".gitattributes", ".gitignore")
+               "third_party", "inputs", "reference")
+ROOT_FILES = ("run_submission.sh", "README.md", "REPRODUCE.md", "UPLOAD.md",
+              ".gitattributes", ".gitignore", ".h3-release")
 REQUIRED = ("run_submission.sh", "InfiniCore/xmake.lua", "InfiniLM/xmake.lua",
             "scripts/h3_source_stage.py", "scripts/h3_bootstrap.py",
             "scripts/h3_delivery.py", "scripts/h3_source_identity.py",
             "scripts/h3_submission_common.sh", "scripts/h3_submission_record.py",
-            "scripts/h3_repro_env.sh", "scripts/reproduce_h3.sh",
+            "scripts/h3_preflight.py",
+            "scripts/h3_repro_env.sh", "scripts/build_hygon.sh",
+            "scripts/h3_dtk_nvcc.sh", "scripts/h3_python_sdk.py", "scripts/h3_python_sdk_cc.sh",
             "requirements/h3_linux_cp311.lock.json", "third_party/h3/manifest.json",
             "inputs/first_frame.png", "reference/case.json",
             "reference/reference_fl2va.mp4")
@@ -68,6 +69,9 @@ def source_rows(root):
                 if entry.is_symlink():
                     raise RuntimeError("Unsafe source symlink: " + str(path))
                 if entry.is_dir(follow_symlinks=False):
+                    # Locked wheels go straight to work/downloads, not source/.
+                    if path == root / "third_party/offline-wheels":
+                        continue
                     if entry.name in IGNORED_DIRS or (current == base and entry.name == "build"):
                         continue
                     visit(base, path)
@@ -97,6 +101,11 @@ def source_rows(root):
 
 def git_metadata(root):
     if not (root / ".git").exists():
+        release = root / ".h3-release"
+        if release.is_file():
+            revision = release.read_text(encoding="ascii").strip()
+            if len(revision) == 40 and all(char in "0123456789abcdef" for char in revision):
+                return revision, None
         return None, None
     env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                GIT_TERMINAL_PROMPT="0")
@@ -125,34 +134,50 @@ def node_directory(source, explicit=None):
         for workspace in (candidate, *candidate.parents):
             if workspace.name == "workspace" and workspace.is_dir():
                 parent = workspace.parent
-                if parent == Path(parent.anchor) or parent.is_relative_to(afs):
+                if parent == Path(parent.anchor):
                     continue
                 key = hashlib.sha256(str(source).encode("utf-8")).hexdigest()[:10]
-                return parent / ("h3-native-" + key)
+                return workspace / ("h3-native-" + key)
     raise RuntimeError(
-        'Cannot locate node workspace. In a NEW eight-GPU terminal, before changing '
-        'directory, run: bash "$IFAB_AFS_HOME/songshanbei-contest/run_submission.sh" '
-        '(or set H3_NODE_ROOT to node storage outside AFS/workspace).')
+        "Cannot locate node workspace. Follow the README launch command in the "
+        "initial directory of a NEW platform terminal.")
 
 
 def stage(source, wheels, node=None):
     source, wheels = (Path(p).resolve() for p in (source, wheels))
+    explicit_node = node is not None
     node = node_directory(source, node)
     afs = Path(os.environ["IFAB_AFS_HOME"]).resolve()
-    if source == afs or not source.is_relative_to(afs):
+    workspace = Path.cwd().resolve()
+    session_node = (
+        not explicit_node
+        or (os.environ.get("H3_ALLOW_SESSION_WORKSPACE") == "1"
+            and workspace.name == "workspace" and node.parent == workspace)
+    )
+    session_source = (
+        explicit_node and session_node and source != workspace and source.is_relative_to(workspace)
+        and not source.is_relative_to(node) and not node.is_relative_to(source)
+    )
+    if not session_source and (source == afs or not source.is_relative_to(afs)):
         raise RuntimeError("Uploaded source must be a project directory inside personal AFS")
     if (node == Path(node.anchor) or node.is_relative_to(afs) or afs.is_relative_to(node)
-            or "workspace" in node.parts):
+            or ("workspace" in node.parts and not session_node)):
         raise RuntimeError("Use node storage outside AFS and the limited workspace")
 
     # All offline inputs are checked before creating or changing the node tree.
+    runtime = predeployed_runtime()
+    if runtime and source != runtime.parent / "delivery/submit_merge_modify":
+        raise RuntimeError("Source directory does not match the predeployed runtime")
     with contextlib.redirect_stdout(sys.stderr):
-        verify_assets(source)
+        assets = verify_assets(source)
     locked = json.loads((source / "requirements/h3_linux_cp311.lock.json").read_text())["wheels"]
-    wheels, zipped = wheel_input(wheels, locked)
-    print("H3_OFFLINE_WHEELS_COMPLETE", len(locked), "ZIP" if zipped else "directory",
+    wheels = wheel_input(wheels, locked)
+    print("H3_OFFLINE_WHEELS_COMPLETE", len(locked), "directory",
           file=sys.stderr, flush=True)
     rows = source_rows(source)
+    if runtime:
+        external = {row["path"] for row in assets["files"] if row["size"] > 64 * 1024**2}
+        rows = [row for row in rows if row["path"] not in external]
 
     marker = node / "source-stage.json"
     previous = {}
@@ -209,8 +234,9 @@ def stage(source, wheels, node=None):
                    wheel_count=len(locked), state="preparing")
     node.mkdir(parents=True, exist_ok=True)
     write_json(marker, receipt)
-    with contextlib.redirect_stdout(sys.stderr):
-        stage_wheels(node / "work", wheels, repo=source)
+    if not runtime:
+        with contextlib.redirect_stdout(sys.stderr):
+            stage_wheels(node / "work", wheels, repo=source)
     def copy_row(row):
         origin = source / row["path"]
         path = target / row["path"]

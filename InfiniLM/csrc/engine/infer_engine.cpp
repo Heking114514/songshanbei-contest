@@ -59,11 +59,23 @@ InferEngine::InferEngine(
     std::optional<infinicore::DataType> kv_cache_dtype,
     bool use_mla,
     const std::string &weight_load_mode,
-    bool pre_transpose)
-    : communication_group_(distributed_config, device_type),
+    bool pre_transpose,
+    std::shared_ptr<distributed::CommunicationGroup> local_tp_group)
+    : communication_group_(local_tp_group ? local_tp_group
+        : std::make_shared<distributed::CommunicationGroup>(distributed_config, device_type)),
       attention_backend_(attention_backend),
       weight_load_mode_(weight_load_mode),
       use_mla_(use_mla) {
+    if (local_tp_group) {
+        const auto &config = communication_group_->get_dist_config();
+        if (distributed_config.pp_size != 1 || distributed_config.pp_stage != 0
+            || distributed_config.moe_ep_backend != config.moe_ep_backend
+            || distributed_config.moe_ep_size != config.moe_ep_size
+            || distributed_config.tp_device_ids != config.tp_device_ids
+            || device_type != communication_group_->get_device_type()) {
+            throw std::invalid_argument("Incompatible local tensor parallel group");
+        }
+    }
     if (weight_load_mode_ != "async" && weight_load_mode_ != "sync") {
         throw std::invalid_argument("weight_load_mode must be either 'async' or 'sync'");
     }
@@ -73,6 +85,12 @@ InferEngine::InferEngine(
 
     // Load model config if model_path is provided, model_path must be valid, and config.json exists
     this->model_config_ = infinilm::config::ConfigFactory::createConfig(config_str);
+    if (communication_group_->overlaps_local_init()) {
+        const auto model_type = model_config_->get_or<std::string>("model_type", "");
+        if (model_type != "minimax_h3" && model_type != "qwen3_vl") {
+            throw std::invalid_argument("Overlapped local TP initialization is limited to MiniMax-H3 and Qwen3-VL");
+        }
+    }
     auto infinilm_config = std::make_shared<infinilm::global_state::InfinilmConfig>(
         attention_backend,
         this->model_config_,
@@ -86,13 +104,13 @@ InferEngine::InferEngine(
         this->model_config_->set_kv_quant_scheme(kv_cache_dtype.value());
     }
     // Create one RankWorker per rank
-    int world_size = communication_group_.get_world_size();
+    int world_size = communication_group_->get_world_size();
     barrier_ = std::make_unique<RankBarrier>((size_t)world_size);
     workers_.reserve(world_size);
     for (int r = 0; r < world_size; ++r) {
         workers_.emplace_back(std::make_unique<RankWorker>(
             infinilm_config,
-            communication_group_.get_rank_info(r),
+            communication_group_->get_rank_info(r),
             cache_config_ != nullptr ? cache_config_.get() : nullptr,
             barrier_.get(),
             enable_graph_compiling,
@@ -141,10 +159,23 @@ void InferEngine::load_params(const std::unordered_map<std::string, infinicore::
 //------------------------------------------------------
 // load_param
 //------------------------------------------------------
-void InferEngine::process_weights_after_loading() {
-    // Process the weights after loading on all workers
-    for (auto &worker : workers_) {
-        worker->process_weights_after_loading();
+void InferEngine::process_weights_after_loading(bool parallel) {
+    communication_group_->wait_for_local_init();
+    if (parallel && workers_.size() > 1 && weight_load_mode_ == "async") {
+        std::vector<std::future<void>> futures;
+        futures.reserve(workers_.size());
+        for (auto &worker : workers_) {
+            futures.emplace_back(std::async(std::launch::async, [rank = worker.get()] {
+                rank->process_weights_after_loading();
+            }));
+        }
+        for (auto &future : futures) {
+            future.get();
+        }
+    } else {
+        for (auto &worker : workers_) {
+            worker->process_weights_after_loading();
+        }
     }
     weights_finalized_ = true;
     this->compile();
@@ -280,6 +311,7 @@ InferEngine::Input::to_model_input(infinicore::Device device) const {
 }
 
 InferEngine::Output InferEngine::forward(const InferEngine::Input &input) {
+    communication_group_->wait_for_local_init();
     // Trigger each worker to run inference
     for (auto &worker : workers_) {
         worker->run(input);
@@ -316,7 +348,7 @@ InferEngine::~InferEngine() {
 }
 
 const distributed::DistConfig &InferEngine::get_dist_config() const {
-    return communication_group_.get_dist_config();
+    return communication_group_->get_dist_config();
 }
 
 //------------------------------------------------------

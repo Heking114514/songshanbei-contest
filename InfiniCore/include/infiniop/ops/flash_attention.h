@@ -16,6 +16,18 @@ __INFINI_C __export infiniStatus_t infiniopCreateFlashAttentionDescriptor(
     float scale,
     char is_causal);
 
+// For a caller that guarantees every logical KV length equals the physical extent.
+__INFINI_C __export infiniStatus_t infiniopCreateFlashAttentionFullKVDescriptor(
+    infiniopHandle_t handle,
+    infiniopFlashAttentionDescriptor_t *desc_ptr,
+    infiniopTensorDescriptor_t out_desc,
+    infiniopTensorDescriptor_t q_desc,
+    infiniopTensorDescriptor_t k_desc,
+    infiniopTensorDescriptor_t v_desc,
+    infiniopTensorDescriptor_t total_kv_len,
+    float scale,
+    char is_causal);
+
 __INFINI_C __export infiniStatus_t infiniopGetFlashAttentionWorkspaceSize(
     infiniopFlashAttentionDescriptor_t desc,
     size_t *size);

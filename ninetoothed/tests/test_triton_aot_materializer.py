@@ -74,7 +74,9 @@ def test_triton_context_guard_uses_context_state_instead_of_device_ordinals():
     assert 'extern "C" void ninetoothed_triton_leave' in source
     assert "cuCtxGetCurrent" in source
     assert "std::mutex" in source
-    assert "std::unordered_map<CUcontext, State>" in source
+    assert "cuCtxGetId(context, &context_id)" in source
+    assert "context_states.find(context_id)" in source
+    assert "std::unordered_map<unsigned long long, State>" in source
     assert "cuCtxGetDevice" not in source
     assert "CUdevice" not in source
 

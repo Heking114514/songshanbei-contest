@@ -35,8 +35,7 @@ end
 
 local PYTHON_INCLUDE = python_include_dir()
 local PYBIND11_INC = pybind11_include_dir()
--- [cluster] boost unused: add_requires("boost", {configs = {stacktrace = true}})
--- [cluster] pip headers: add_requires("pybind11")
+-- Python headers are discovered through the selected interpreter or explicit paths.
 
 -- Define color codes
 local GREEN = '\27[0;32m'
@@ -282,11 +281,30 @@ end
 option("ninetoothed")
     set_default(false)
     set_showmenu(true)
-    set_description("Whether to complie NineToothed implementations")
+    set_description("Build the general NineToothed implementations")
 option_end()
 
 if has_config("ninetoothed") then
     add_defines("ENABLE_NINETOOTHED")
+    if not (has_config("nv-gpu") or has_config("hygon-dcu")) then
+        raise("NineToothed device exports require the NVIDIA or Hygon backend")
+    end
+end
+
+-- H3 exports only: use NineToothed SSA -> HCU -> native HIP module adapter.
+-- Leave unrelated legacy AOT operators disabled with --ninetoothed=n.
+option("h3-ninetoothed")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Build H3 NineToothed HCU exports")
+option_end()
+if has_config("h3-ninetoothed") then
+    if has_config("ninetoothed") then
+        raise("Select either the general or H3 NineToothed exports")
+    end
+    if not has_config("hygon-dcu") then
+        raise("H3 NineToothed exports require --hygon-dcu=y")
+    end
 end
 
 -- Flash-Attn
@@ -689,8 +707,16 @@ target("infiniop")
     end
     set_languages("cxx17")
     add_files("src/infiniop/devices/handle.cc")
-    add_files("src/infiniop/ops/*/operator.cc", "src/infiniop/ops/*/*/operator.cc")
+    local operator_files = "src/infiniop/ops/*/operator.cc"
+    if has_config("h3-ninetoothed") then
+        operator_files = operator_files .. "|h3_*/operator.cc|flash_attention/operator.cc"
+    end
+    add_files(operator_files, "src/infiniop/ops/*/*/operator.cc")
     add_files("src/infiniop/*.cc")
+    if has_config("h3-ninetoothed") then
+        add_files("src/infiniop/ops/h3_*/operator.cc", {defines = {"ENABLE_H3_NINETOOTHED"}})
+        add_files("src/infiniop/ops/flash_attention/operator.cc", {defines = {"ENABLE_H3_NINETOOTHED", "ENABLE_HYGON_API"}})
+    end
 
     set_installdir(os.getenv("INFINI_ROOT") or (os.getenv(is_host("windows") and "HOMEPATH" or "HOME") .. "/.infini"))
     add_installfiles("include/infiniop/(**/*.h)", {prefixdir = "include/infiniop"})
@@ -1087,10 +1113,18 @@ target("infinicore_cpp_api")
     add_files("src/infinicore/ops/*/*.cc")
     add_files("src/infinicore/ops/*/*/*.cc")
     add_files("src/infinicore/ops/*/*/*/*.cc")
-    -- Hygon private sources carry their own feature guards. Keep them in the
-    -- target so ATen-backed operators such as fixed-length MHA are available
-    -- even when the optional flash-attn ABI is not configured.
     if has_config("hygon-dcu") then
+        -- Keep ATen validation fallbacks out of the H3 submission build.
+        if has_config("h3-ninetoothed") then
+            remove_files(
+                "src/infinicore/ops/conv1d/hygon/*.cc",
+                "src/infinicore/ops/conv_transpose1d/hygon/*.cc",
+                "src/infinicore/ops/group_norm/hygon/*.cc",
+                "src/infinicore/ops/snake_beta/hygon/*.cc",
+                "src/infinicore/ops/multi_head_attention_varlen/hygon/*.cc",
+                "src/infinicore/ops/mha_kvcache/hygon/*.cc"
+            )
+        end
         if get_config("flash-attn") and get_config("flash-attn") ~= "" then
             add_files("src/infinicore/adaptor/flash_attn/hygon/*.cc")
         end
@@ -1140,7 +1174,12 @@ target("_infinicore")
 
     set_kind("shared")
     local INFINI_ROOT = os.getenv("INFINI_ROOT") or (os.getenv(is_host("windows") and "HOMEPATH" or "HOME") .. "/.infini")
-    add_includedirs(INFINI_ROOT.."/include", { public = true })
+    if has_config("h3-ninetoothed") then
+        -- Paired H3 builds must not depend on timestamp-churning SDK copies.
+        add_includedirs(path.join(os.projectdir(), "include"), { public = true })
+    else
+        add_includedirs(INFINI_ROOT.."/include", { public = true })
+    end
 
     add_linkdirs(INFINI_ROOT.."/lib")
     add_links("infiniop", "infinirt", "infiniccl")
@@ -1184,3 +1223,15 @@ target_end()
 
 -- Tests
 includes("xmake/test.lua")
+
+
+-- Build/install the H3 dependency graph in one xmake invocation. The same
+-- targets and transitive dependencies remain enabled; their compile flags
+-- are unchanged by group membership.
+if has_config("h3-ninetoothed") then
+    for _, name in ipairs({"infiniop", "infinirt", "infiniccl", "infinicore_cpp_api", "_infinicore"}) do
+        target(name)
+            set_group("h3-submission")
+        target_end()
+    end
+end

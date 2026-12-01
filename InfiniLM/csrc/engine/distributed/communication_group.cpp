@@ -3,12 +3,20 @@
 #include "tcp_rendezvous.hpp"
 
 #include <exception>
+#include <chrono>
 #include <stdexcept>
 #include <thread>
 
 namespace infinilm::engine::distributed {
+namespace {
+double startup_seconds() {
+    return std::chrono::duration<double>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+} // namespace
 
-CommunicationGroup::CommunicationGroup(const DistConfig &dist_config, infinicore::Device::Type device_type)
+CommunicationGroup::CommunicationGroup(const DistConfig &dist_config, infinicore::Device::Type device_type,
+                                       bool overlap_local_init)
     : dist_config_(dist_config), device_type_(device_type),
       communicators_(std::vector<infinicclComm_t>(dist_config.tp_device_ids.size(), nullptr)),
       world_communicators_(std::vector<infinicclComm_t>(dist_config.tp_device_ids.size(), nullptr)) {
@@ -20,21 +28,49 @@ CommunicationGroup::CommunicationGroup(const DistConfig &dist_config, infinicore
         throw std::runtime_error("DistConfig.pp_stage must be in [0, pp_size)");
     }
 
+    const double context_started = startup_seconds();
     size_t world_size = dist_config_.tp_device_ids.size();
     size_t device_count = infinicore::context::getDeviceCount(device_type);
     if (device_count < world_size) {
         throw std::runtime_error("infinilm::engine::distributed::CommunicationGroup error, world size is larger than the number of available GPUs. world size: " + std::to_string(world_size) + ", device count: " + std::to_string(device_count));
     }
 
+    if (overlap_local_init) {
+        if (device_type_ != infinicore::Device::Type::HYGON || dist_config_.pp_size != 1 || world_size < 2) {
+            throw std::invalid_argument("Overlapped local TP initialization requires multiple local Hygon devices");
+        }
+        RUN_INFINI(infinicclHygonCommPrepareAll(
+            communicators_.data(), world_size, dist_config_.tp_device_ids.data()));
+        try {
+            local_init_ = std::async(std::launch::async, [this, world_size] {
+                const double started = startup_seconds();
+                RUN_INFINI(infinicclHygonCommConnectAll(
+                    communicators_.data(), world_size, dist_config_.tp_device_ids.data()));
+                spdlog::info("H3_STARTUP_COMM_OVERLAP ranks={} comm_s={:.6f}",
+                             world_size, startup_seconds() - started);
+            }).share();
+        } catch (...) {
+            for (auto comm : communicators_) {
+                infinicclCommDestroy(comm);
+            }
+            throw;
+        }
+        return;
+    }
+
     if (infinicore::context::getDevice().getType() != device_type_) {
         infinicore::context::setDevice(infinicore::Device(device_type_, 0));
     }
     if (world_size > 1) {
+        const double comm_started = startup_seconds();
         RUN_INFINI(infinicclCommInitAll(
             (infiniDevice_t)infinicore::context::getDevice().getType(),
             communicators_.data(),
             dist_config.tp_device_ids.size(),
             dist_config.tp_device_ids.data()));
+        const double comm_ended = startup_seconds();
+        spdlog::info("H3_STARTUP_COMM ranks={} context_begin={:.6f} comm_begin={:.6f} comm_end={:.6f} comm_s={:.6f}",
+                     world_size, context_started, comm_started, comm_ended, comm_ended - comm_started);
         spdlog::info(
             "Intra-node TP communicator established: node_rank={}, local_ranks={}",
             dist_config_.pp_stage,
@@ -105,6 +141,7 @@ RankInfo CommunicationGroup::get_rank_info(int rank) const {
     info.tp_rank = rank;
     info.device = infinicore::Device(device_type_, dist_config_.tp_device_ids[rank]);
     info.comm = communicators_[rank];
+    info.group = this;
     info.pp_size = dist_config_.pp_size;
     info.pp_stage = dist_config_.pp_stage;
     info.world_size = dist_config_.pp_size * info.tp_size;
@@ -117,7 +154,16 @@ int CommunicationGroup::get_world_size() const {
     return dist_config_.tp_device_ids.size();
 }
 
+void CommunicationGroup::wait_for_local_init() const {
+    if (local_init_.valid()) {
+        local_init_.get();
+    }
+}
+
 CommunicationGroup::~CommunicationGroup() {
+    if (local_init_.valid()) {
+        local_init_.wait();
+    }
     if (communicators_.size() > 1) {
         for (auto &comm : communicators_) {
             infinicclCommDestroy(comm);

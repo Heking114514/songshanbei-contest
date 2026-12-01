@@ -34,6 +34,8 @@ std::vector<int64_t> tensor_to_i64_vector(const infinicore::Tensor &tensor) {
 std::shared_ptr<infinilm::config::ModelConfig> make_text_config(
     const std::shared_ptr<infinilm::config::ModelConfig> &model_config) {
     auto text_json = model_config->get_config_json().at("text_config");
+    text_json["condition_encoder_shared_embedding"] =
+        model_config->get_or<bool>("condition_encoder_shared_embedding", false);
     const auto &root = model_config->get_config_json();
     if (root.contains("condition_encoder_num_hidden_layers")) {
         text_json["num_hidden_layers"] = root.at("condition_encoder_num_hidden_layers");

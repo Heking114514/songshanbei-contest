@@ -17,6 +17,20 @@ __pycache__/
 
 /.h3-submission/
 
-# Release wheels are placed here after downloading.
-/offline-wheels/*
-!/offline-wheels/README.md
+# Local handover, analysis, and generated run evidence.
+/handover.md
+/handover/
+/analysis/
+/analysis*.md
+/results/
+/result/
+
+# Legacy dependency locations.
+/offline-wheels/
+/h3-offline-wheels-linux-cp311.zip
+
+# Standalone native build settings and scratch output.
+/.h3-build-config/
+
+# Local development scripts, tests, notes, and run evidence.
+/dev/

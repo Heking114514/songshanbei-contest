@@ -2,8 +2,8 @@
 #include "../../handle.h"
 #include "infiniop/ops/h3_modulation.h"
 
-#if defined(ENABLE_NVIDIA_API) || defined(ENABLE_HYGON_API)
-#include "nvidia/h3_modulation_nvidia.cuh"
+#if defined(ENABLE_H3_NINETOOTHED)
+#include "ninetoothed/h3_modulation.h"
 #endif
 
 __INFINI_C infiniStatus_t infiniopCreateH3ModulationDescriptor(
@@ -17,19 +17,16 @@ __INFINI_C infiniStatus_t infiniopCreateH3ModulationDescriptor(
 
 #define CREATE(CASE, NAMESPACE)                                                 \
     case CASE:                                                                  \
-        return op::h3_modulation::NAMESPACE::Descriptor::create(           \
+        return op::h3_modulation::NAMESPACE::Descriptor::create(               \
             handle,                                                             \
-            reinterpret_cast<op::h3_modulation::NAMESPACE::Descriptor **>( \
+            reinterpret_cast<op::h3_modulation::NAMESPACE::Descriptor **>(     \
                 desc_ptr),                                                      \
             output_desc,                                                        \
             x_desc, branch_desc, table_desc, indices_desc, mode)
 
     switch (handle->device) {
-#ifdef ENABLE_NVIDIA_API
-        CREATE(INFINI_DEVICE_NVIDIA, nvidia);
-#endif
-#ifdef ENABLE_HYGON_API
-        CREATE(INFINI_DEVICE_HYGON, nvidia);
+#if defined(ENABLE_H3_NINETOOTHED)
+        CREATE(INFINI_DEVICE_HYGON, ninetoothed);
 #endif
     default:
         return INFINI_STATUS_DEVICE_TYPE_NOT_SUPPORTED;
@@ -48,15 +45,12 @@ __INFINI_C infiniStatus_t infiniopH3Modulation(
 #define CALCULATE(CASE, NAMESPACE)                                              \
     case CASE:                                                                  \
         return reinterpret_cast<                                                \
-                   const op::h3_modulation::NAMESPACE::Descriptor *>(desc) \
+                   const op::h3_modulation::NAMESPACE::Descriptor *>(desc)     \
             ->calculate(output, x, branch, table, indices, stream)
 
     switch (desc->device_type) {
-#ifdef ENABLE_NVIDIA_API
-        CALCULATE(INFINI_DEVICE_NVIDIA, nvidia);
-#endif
-#ifdef ENABLE_HYGON_API
-        CALCULATE(INFINI_DEVICE_HYGON, nvidia);
+#if defined(ENABLE_H3_NINETOOTHED)
+        CALCULATE(INFINI_DEVICE_HYGON, ninetoothed);
 #endif
     default:
         return INFINI_STATUS_DEVICE_TYPE_NOT_SUPPORTED;
@@ -71,15 +65,12 @@ __INFINI_C infiniStatus_t infiniopDestroyH3ModulationDescriptor(
 #define DESTROY(CASE, NAMESPACE)                                          \
     case CASE:                                                            \
         delete reinterpret_cast<                                          \
-            const op::h3_modulation::NAMESPACE::Descriptor *>(desc); \
+            const op::h3_modulation::NAMESPACE::Descriptor *>(desc);      \
         return INFINI_STATUS_SUCCESS
 
     switch (desc->device_type) {
-#ifdef ENABLE_NVIDIA_API
-        DESTROY(INFINI_DEVICE_NVIDIA, nvidia);
-#endif
-#ifdef ENABLE_HYGON_API
-        DESTROY(INFINI_DEVICE_HYGON, nvidia);
+#if defined(ENABLE_H3_NINETOOTHED)
+        DESTROY(INFINI_DEVICE_HYGON, ninetoothed);
 #endif
     default:
         return INFINI_STATUS_DEVICE_TYPE_NOT_SUPPORTED;

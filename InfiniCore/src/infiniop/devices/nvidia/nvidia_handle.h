@@ -64,6 +64,7 @@ struct Handle : public nvidia::Handle {
 
 public:
     static infiniStatus_t create(InfiniopHandle **handle_ptr, int device_id);
+    infiniStatus_t warmupBlas() const;
 };
 
 } // namespace hygon

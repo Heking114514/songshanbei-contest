@@ -1,6 +1,8 @@
 #include "broadcast_to_cpu.h"
 #include "../../../devices/cpu/common_cpu.h"
+#ifdef ENABLE_OMP
 #include <omp.h>
+#endif
 #include <vector>
 
 #include "../../../../utils/custom_types.h"

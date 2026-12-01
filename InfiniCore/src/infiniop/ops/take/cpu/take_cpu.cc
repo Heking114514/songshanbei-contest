@@ -2,7 +2,9 @@
 #include "../../../devices/cpu/common_cpu.h"
 #include <algorithm>
 #include <cstring>
+#ifdef ENABLE_OMP
 #include <omp.h>
+#endif
 
 namespace op::take::cpu {
 

@@ -42,7 +42,8 @@ infinicore::Tensor create_layer_kv_cache(
     const infinicore::Size num_v_heads,
     const infinicore::Size max_positional_embedding,
     const infinicore::DataType dtype,
-    const StaticKVCacheConfig &config) {
+    const StaticKVCacheConfig &config,
+    bool async_zero) {
     ASSERT((num_k_heads == num_v_heads) && (k_dim == v_dim));
 
     const engine::distributed::RankInfo &rank_info = infinilm::global_state::get_tensor_model_parallel_rank_info();
@@ -66,9 +67,13 @@ infinicore::Tensor create_layer_kv_cache(
          kv_dim},
         dtype,
         rank_info.device);
-    set_zeros(kv_cache);
-
-    infinicore::context::syncStream();
+    if (async_zero) {
+        // The model allocator drains the rank's stream after all static layers.
+        set_zeros_device_async(kv_cache);
+    } else {
+        set_zeros(kv_cache);
+        infinicore::context::syncStream();
+    }
 
     return kv_cache;
 }

@@ -31,7 +31,8 @@ infinicore::Tensor create_layer_kv_cache(
     infinicore::Size num_v_heads,
     infinicore::Size max_positional_embedding,
     infinicore::DataType dtype,
-    const StaticKVCacheConfig &config);
+    const StaticKVCacheConfig &config,
+    bool async_zero = false);
 
 } // namespace StaticKVCache
 

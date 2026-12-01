@@ -1141,6 +1141,19 @@ class _ApplicationSSABuilder:
         if constructor is not None:
             return constructor
 
+        # Keep the historical third positional dot operand as an output.
+        # An explicit keyword represents a true MMA accumulator instead.
+        if name == "dot" and node.keywords:
+            if (len(node.args) != 2 or len(node.keywords) != 1
+                    or node.keywords[0].arg != "accumulator"):
+                raise _lowering_error(node, "dot accumulator requires two inputs and accumulator=value")
+            values = tuple(self._lower_expr(arg, operations, env)
+                           for arg in (*node.args, node.keywords[0].value))
+            return self._emit(
+                operations, "linalg.dot", operands=tuple(v.name for v in values),
+                result_type=values[2].type,
+            )
+
         operands = tuple(self._lower_expr(arg, operations, env) for arg in node.args)
         handlers = (
             self._lower_memory_call,

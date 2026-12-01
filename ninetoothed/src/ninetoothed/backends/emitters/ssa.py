@@ -1571,12 +1571,19 @@ def _emit_linalg_dot(
             "dot", tuple(_emit_value(operand, ctx) for operand in op.operands)
         )
 
+    # The explicit accumulator keyword is currently a Triton MMA feature.
+    # Fail clearly on other backends instead of emitting an unknown intrinsic;
+    # historical dot(a, b, output) still lowers to the two-operand operation.
+    if len(op.operands) == 3 and ctx.target.backend != "triton":
+        raise NotImplementedError("dot(accumulator=...) currently requires the Triton backend")
+
     lhs, rhs = op.operands[:2]
     lhs_axes = _value_axes(lhs, ctx)
     rhs_axes = _value_axes(rhs, ctx)
     result_axes = tuple(str(dim) for dim in op.results[0].type.shape)
 
-    if ctx.native_block_program and len(lhs_axes) == 2 and len(rhs_axes) == 2:
+    if (ctx.native_block_program and len(op.operands) == 2
+            and len(lhs_axes) == 2 and len(rhs_axes) == 2):
         result = ctx.target.emit_block_dot(op, ctx, coords=coords)
 
         if result is not None:
@@ -1586,7 +1593,10 @@ def _emit_linalg_dot(
         lhs_value = _emit_element(lhs, ctx.target.block_coords(lhs_axes), ctx)
         rhs_value = _emit_element(rhs, ctx.target.block_coords(rhs_axes), ctx)
         args = ctx.target.coerce_dot_args(op, (lhs_value, rhs_value), ctx)
-
+        if len(op.operands) == 3:
+            accumulator = _emit_element(
+                op.operands[2], ctx.target.block_coords(result_axes), ctx)
+            return ctx.target.call("block_dot_accumulate", (*args, accumulator))
         return ctx.target.call("block_dot", args)
 
     if not lhs_axes or not rhs_axes:
@@ -1597,7 +1607,10 @@ def _emit_linalg_dot(
     local = f"{_local_symbol(op.results[0].name, ctx)}_dot"
     accumulator_dtype = _dot_accumulator_dtype(op, ctx)
     acc_type = ssa.Type(kind="scalar", dtype=accumulator_dtype)
-    init = "0.0"
+    init = (_emit_element(op.operands[2],
+                          tuple(coords) if coords is not None else _current_coords(result_axes, ctx),
+                          ctx)
+            if len(op.operands) == 3 else "0.0")
 
     if ctx.target.vector_value_semantics and ctx.mask_expr is not None:
         dtype = _normalize_dtype(acc_type.dtype or "float32")
@@ -1725,6 +1738,17 @@ def _emit_element(name: str, coords: tuple[str, ...], ctx: _EmitContext) -> str:
     op = ctx.operations.get(name)
 
     if op is None:
+        return _emit_value(name, ctx)
+
+    if (ctx.block_program and ctx.target.vector_value_semantics
+            and op.results and op.results[0].type.kind == "tensor"
+            and coords == _current_coords(_value_axes(name, ctx), ctx)
+            and (op.opcode in {"linalg.dot", "linalg.matmul", "tensor.cast", "select.where"}
+                 or op.opcode.startswith(("arith.", "cmp.", "math.")))
+            and op.opcode != "arith.constant"):
+        # A full block is the SSA value itself. Recursively inlining it here
+        # duplicates dot/softmax producers when a later operand materializes
+        # the same value (for example the online-softmax correction).
         return _emit_value(name, ctx)
 
     if op.opcode.startswith("dtype."):
@@ -3034,6 +3058,45 @@ def _emit_reduce(local: str, op: ssa.Operation, ctx: _EmitContext) -> str:
     return acc_expr
 
 
+
+def _hoist_readonly_block_inputs(op: ssa.Operation, ctx: _EmitContext) -> None:
+    """Materialize invariant input tiles before a loop with no memory effects."""
+    if not (ctx.block_program and ctx.target.vector_value_semantics):
+        return
+    inner_ops = []
+    local_names = set()
+    def visit(region):
+        local_names.update(value.name for value in region.args)
+        for inner in region.operations:
+            inner_ops.append(inner)
+            local_names.update(value.name for value in inner.results)
+            for child in inner.regions:
+                visit(child)
+    for region in op.regions:
+        visit(region)
+    if any(inner.opcode.startswith(("mem.store", "mem.atomic", "call."))
+           for inner in inner_ops):
+        return
+    seen = set()
+    def demand(name):
+        if name in seen or name in local_names or not name.startswith("%"):
+            return
+        seen.add(name)
+        producer = ctx.operations.get(name)
+        if producer is None:
+            return
+        for operand in producer.operands:
+            demand(operand)
+        if (producer.opcode == "tensor.extract" and producer.results
+                and producer.results[0].type.kind == "tensor"
+                and len(producer.results[0].type.shape) == 2
+                and producer.operands[0] in ctx.tensor_infos):
+            _emit_value(name, ctx)
+    for inner in inner_ops:
+        for operand in inner.operands:
+            demand(operand)
+
+
 def _emit_scf_for(local: str, op: ssa.Operation, ctx: _EmitContext) -> str | None:
     if ctx.native_block_program:
         fused = ctx.target.emit_reduction_loop(local, op, ctx)
@@ -3105,6 +3168,7 @@ def _emit_scf_for(local: str, op: ssa.Operation, ctx: _EmitContext) -> str | Non
         else:
             vector_bindings.discard(block_arg)
 
+    _hoist_readonly_block_inputs(op, ctx)
     ctx.lines.append(ctx.target.loop_header(loop_var, lower, upper, step))
     body_lines: list[str] = []
     body = ctx.child(

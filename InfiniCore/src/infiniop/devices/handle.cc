@@ -79,6 +79,18 @@ __INFINI_C infiniStatus_t infiniopCreateHandle(infiniopHandle_t *handle_ptr) {
 #undef CREATE
 }
 
+__INFINI_C infiniStatus_t infiniopHygonWarmupBlas(infiniopHandle_t handle) {
+#ifdef ENABLE_HYGON_API
+    if (!handle) {
+        return INFINI_STATUS_NULL_POINTER;
+    }
+    if (handle->device == INFINI_DEVICE_HYGON) {
+        return static_cast<device::hygon::Handle *>(handle)->warmupBlas();
+    }
+#endif
+    return INFINI_STATUS_DEVICE_TYPE_NOT_SUPPORTED;
+}
+
 __INFINI_C infiniStatus_t infiniopDestroyHandle(infiniopHandle_t handle) {
 
 #define DELETE(CASE, NAMESPACE)                                       \

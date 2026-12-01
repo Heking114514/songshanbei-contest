@@ -67,6 +67,16 @@ __INFINI_C infiniStatus_t infinicclCommInitAll(
 #undef COMM_INIT_ALL
 }
 
+__INFINI_C infiniStatus_t infinicclHygonCommPrepareAll(
+    infinicclComm_t *comms, int ndevice, const int *device_ids) {
+    return infiniccl::cuda::hygonCommPrepareAll(comms, ndevice, device_ids);
+}
+
+__INFINI_C infiniStatus_t infinicclHygonCommConnectAll(
+    infinicclComm_t *comms, int ndevice, const int *device_ids) {
+    return infiniccl::cuda::hygonCommConnectAll(comms, ndevice, device_ids);
+}
+
 __INFINI_C infiniStatus_t infinicclGetUniqueId(
     infinicclUniqueId_t *unique_id) {
     if (unique_id == nullptr) {

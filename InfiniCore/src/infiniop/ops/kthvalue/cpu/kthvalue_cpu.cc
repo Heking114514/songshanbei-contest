@@ -2,7 +2,9 @@
 #include "../../../devices/cpu/common_cpu.h"
 #include <algorithm>
 #include <cstdint>
+#ifdef ENABLE_OMP
 #include <omp.h>
+#endif
 #include <type_traits> // 引入 type_traits 以支持 constexpr 判断
 #include <utility>
 #include <vector>

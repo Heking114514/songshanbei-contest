@@ -39,6 +39,8 @@
 namespace infinicore::adaptor {
 inline at::ScalarType to_at_dtype(DataType dtype) {
     switch (dtype) {
+    case DataType::F64:
+        return at::kDouble;
     case DataType::F32:
         return at::kFloat;
     case DataType::F16:

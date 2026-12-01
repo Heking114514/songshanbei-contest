@@ -33,7 +33,8 @@ public:
         std::optional<infinicore::DataType> kv_cache_dtype = std::nullopt,
         bool use_mla = false,
         const std::string &weight_load_mode = "async",
-        bool pre_transpose = false);
+        bool pre_transpose = false,
+        std::shared_ptr<distributed::CommunicationGroup> local_tp_group = nullptr);
 
     // Load a parameter to all workers (each can extract its shard inside RankWorker)
     void load_param(const std::string &name, const infinicore::Tensor &param);
@@ -42,7 +43,7 @@ public:
     void load_params(const std::unordered_map<std::string, infinicore::Tensor> &params, bool strict = true);
 
     // process the weights after loading on all workers (e.g., for quantization)
-    void process_weights_after_loading();
+    void process_weights_after_loading(bool parallel = false);
 
     // return the parameters (i.e. weights and biases).
     std::vector<std::unordered_map<std::string, infinicore::nn::Parameter>> state_dict();
@@ -66,9 +67,9 @@ public:
     const cache::CacheConfig *get_cache_config() const { return cache_config_.get(); }
 
 protected:
-    std::vector<std::unique_ptr<RankWorker>> workers_;
+    std::shared_ptr<distributed::CommunicationGroup> communication_group_;
     std::unique_ptr<RankBarrier> barrier_;
-    distributed::CommunicationGroup communication_group_;
+    std::vector<std::unique_ptr<RankWorker>> workers_;
     std::unique_ptr<cache::CacheConfig> cache_config_;
     std::shared_ptr<infinilm::config::ModelConfig> model_config_;
     backends::AttentionBackend attention_backend_ = backends::AttentionBackend::Default;

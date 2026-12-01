@@ -3,31 +3,26 @@
 
 #include "../utils.hpp"
 
+#include <vector>
+
 namespace infinicore {
 
 thread_local Runtime *ContextImpl::current_runtime_ = nullptr;
 
 Runtime *ContextImpl::getCurrentRuntime() {
     if (current_runtime_ == nullptr) {
-        spdlog::debug("current_runtime_ is null, performing lazy initialization");
-        // Lazy initialization: use the first available runtime
-        // Try to find the first non-CPU device, fallback to CPU
-        for (int i = int(Device::Type::COUNT) - 1; i > 0; i--) {
-            if (!runtime_table_[i].empty() && runtime_table_[i][0] != nullptr) {
-                current_runtime_ = runtime_table_[i][0].get()->activate();
-                spdlog::debug("Lazy init: Set current_runtime_ to {} (ptr={})", current_runtime_->device().toString(), static_cast<void *>(current_runtime_));
-                return current_runtime_;
-            }
-        }
-        // Fallback to CPU runtime
-        if (!runtime_table_[0].empty() && runtime_table_[0][0] != nullptr) {
-            current_runtime_ = runtime_table_[0][0].get()->activate();
-            spdlog::debug("Lazy init: Set current_runtime_ to {} (ptr={})", current_runtime_->device().toString(), static_cast<void *>(current_runtime_));
-        }
-    } else {
-        spdlog::debug("getCurrentRuntime() returning {} (ptr={})", current_runtime_->device().toString(), static_cast<void *>(current_runtime_));
+        current_runtime_ = default_runtime_->activate();
     }
     return current_runtime_;
+}
+
+Runtime *ContextImpl::getOrCreateRuntime(Device device) {
+    auto &slot = runtime_table_[int(device.getType())][device.getIndex()];
+    // Rank workers from different engines can first use the same device concurrently.
+    std::call_once(slot.initialized, [&] {
+        slot.runtime.reset(new Runtime(device));
+    });
+    return slot.runtime.get();
 }
 
 void ContextImpl::setDevice(Device device) {
@@ -42,13 +37,7 @@ void ContextImpl::setDevice(Device device) {
         warn_switch_runtime = true;
     }
 
-    if (runtime_table_[int(device.getType())][device.getIndex()] == nullptr) {
-        // Lazy initialization of runtime if never set before.
-        runtime_table_[int(device.getType())][device.getIndex()] = std::unique_ptr<Runtime>(new Runtime(device));
-        current_runtime_ = runtime_table_[int(device.getType())][device.getIndex()].get();
-    } else {
-        current_runtime_ = runtime_table_[int(device.getType())][device.getIndex()].get()->activate();
-    }
+    current_runtime_ = getOrCreateRuntime(device)->activate();
 }
 
 size_t ContextImpl::getDeviceCount(Device::Type type) {
@@ -64,24 +53,19 @@ ContextImpl::ContextImpl() {
     std::vector<int> device_counter(static_cast<size_t>(Device::Type::COUNT));
     INFINICORE_CHECK_ERROR(infinirtGetAllDeviceCount(device_counter.data()));
 
-    // Reserve runtime slot for all devices.
-    runtime_table_[0].resize(device_counter[0]);
-    runtime_table_[0][0] = std::unique_ptr<Runtime>(new Runtime(Device(Device::Type::CPU, 0)));
+    for (size_t type = 0; type < device_counter.size(); ++type) {
+        runtime_table_[type].resize(device_counter[type]);
+    }
 
-    // Context will try to use the first non-cpu available device as the default runtime.
-    for (int i = int(Device::Type::COUNT) - 1; i > 0; i--) {
-        if (device_counter[i] > 0) {
-            runtime_table_[i].resize(device_counter[i]);
-            if (current_runtime_ == nullptr) {
-                runtime_table_[i][0] = std::unique_ptr<Runtime>(new Runtime(Device(Device::Type(i), 0)));
-                current_runtime_ = runtime_table_[i][0].get();
-            }
+    default_runtime_ = getOrCreateRuntime(Device::cpu());
+    // Keep the same priority for the default accelerator.
+    for (int type = int(Device::Type::COUNT) - 1; type > 0; --type) {
+        if (device_counter[type] > 0) {
+            default_runtime_ = getOrCreateRuntime(Device(Device::Type(type), 0));
+            break;
         }
     }
-
-    if (current_runtime_ == nullptr) {
-        current_runtime_ = runtime_table_[0][0].get();
-    }
+    current_runtime_ = default_runtime_;
 }
 
 namespace context {

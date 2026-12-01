@@ -5,10 +5,13 @@
 #include <infiniccl.h>
 #include <infinicore/context/context.hpp>
 
+#include <future>
 #include <sstream>
 #include <vector>
 
 namespace infinilm::engine::distributed {
+
+class CommunicationGroup;
 
 // Communicator each rank will hold
 struct RankInfo {
@@ -20,6 +23,7 @@ struct RankInfo {
     int tp_rank;
     // Local communicator for current node
     infinicclComm_t comm;
+    const CommunicationGroup *group = nullptr;
     // Inter-node pipeline parallelism size
     int pp_size;
     // Inter-node pipeline parallelism stage number of this node
@@ -58,13 +62,21 @@ struct RankInfo {
 // The communication group managed by model infer engine
 class CommunicationGroup {
 public:
-    explicit CommunicationGroup(const DistConfig &dist_config, infinicore::Device::Type device_type);
+    explicit CommunicationGroup(const DistConfig &dist_config, infinicore::Device::Type device_type,
+                                bool overlap_local_init = false);
+
+    void wait_for_local_init() const;
+    bool overlaps_local_init() const { return local_init_.valid(); }
 
     const DistConfig &get_dist_config() const;
 
     RankInfo get_rank_info(int rank) const;
 
     int get_world_size() const;
+
+    infinicore::Device::Type get_device_type() const {
+        return device_type_;
+    }
 
     ~CommunicationGroup();
 
@@ -73,6 +85,7 @@ protected:
     infinicore::Device::Type device_type_;
     std::vector<infinicclComm_t> communicators_;
     std::vector<infinicclComm_t> world_communicators_;
+    std::shared_future<void> local_init_;
 };
 
 } // namespace infinilm::engine::distributed

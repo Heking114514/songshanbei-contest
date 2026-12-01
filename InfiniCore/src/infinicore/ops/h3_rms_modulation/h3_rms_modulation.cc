@@ -59,12 +59,12 @@ void h3_rms_modulation_(
         throw std::invalid_argument("H3 RMS fusion invalid weight/indices");
     }
     for (const auto &input : {x, branch, weight, table, indices}) {
-        if (h3_experiment_detail::overlaps(output, input)
-            || (mode == 2 && h3_experiment_detail::overlaps(residual, input))) {
+        if (h3_fused_detail::overlaps(output, input)
+            || (mode == 2 && h3_fused_detail::overlaps(residual, input))) {
             throw std::invalid_argument("H3 RMS fusion outputs must not alias inputs");
         }
     }
-    if (h3_experiment_detail::overlaps(output, residual)) {
+    if (h3_fused_detail::overlaps(output, residual)) {
         throw std::invalid_argument("H3 RMS fusion outputs must be disjoint");
     }
     H3RmsModulation::execute(output, residual, x, branch, weight, table, indices,

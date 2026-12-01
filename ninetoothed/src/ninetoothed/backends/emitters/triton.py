@@ -238,6 +238,9 @@ class TritonTarget(EmitterTarget):
         if name == "block_dot" and len(args) == 2:
             return f"tl.dot({args[0]}, {args[1]})"
 
+        if name == "block_dot_accumulate" and len(args) == 3:
+            return f"tl.dot({args[0]}, {args[1]}, {args[2]})"
+
         if name == "expm1":
             return f"({self.call('exp', args)} - 1.0)"
 

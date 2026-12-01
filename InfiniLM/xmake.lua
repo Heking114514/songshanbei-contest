@@ -44,14 +44,40 @@ target("_infinilm")
 
     -- add_includedirs("csrc", { public = false })
     -- add_includedirs("csrc/pybind11", { public = false })
-    add_includedirs(INFINI_ROOT.."/include", { public = true })
+    -- The paired H3 source build supplies headers from the Core checkout so
+    -- repeated installation cannot invalidate every LM translation unit.
+    -- Standalone InfiniLM keeps the installed SDK as its default.
+    local infinicore_include = os.getenv("INFINILM_INFINICORE_INCLUDE")
+    if infinicore_include and infinicore_include ~= "" then
+        infinicore_include = path.absolute(infinicore_include)
+        if not os.isfile(path.join(infinicore_include, "infinicore.hpp"))
+            or not os.isfile(path.join(infinicore_include, "infiniop.h")) then
+            raise("INFINILM_INFINICORE_INCLUDE must contain the matching Core public headers")
+        end
+    else
+        infinicore_include = path.join(INFINI_ROOT, "include")
+    end
+    add_includedirs(infinicore_include, { public = true })
     -- spdlog is already included globally via add_includedirs at the top
 
     add_linkdirs(INFINI_ROOT.."/lib")
     add_links("infinicore_cpp_api", "infiniop", "infinirt", "infiniccl")
 
-    -- Add C++ sources
-    add_files("csrc/**.cpp")
+    -- H3 needs its DiT and the complete Qwen3-VL condition encoder,
+    -- including Qwen35's shared vision implementation. Other model
+    -- registrars can be omitted without changing either loaded model.
+    if os.getenv("INFINILM_H3_ONLY") == "1" then
+        for _, sourcefile in ipairs(os.files("csrc/**.cpp")) do
+            local relative = path.relative(path.absolute(sourcefile), os.projectdir()):gsub("\\", "/")
+            local model = relative:match("^csrc/models/([^/]+)/")
+            if not model or model == "minimax_h3" or model == "qwen3_vl"
+                or relative == "csrc/models/qwen3_5/qwen3_5_vision.cpp" then
+                add_files(sourcefile)
+            end
+        end
+    else
+        add_files("csrc/**.cpp")
+    end
     add_files("csrc/**.cc")
 
     set_installdir("python/infinilm")
